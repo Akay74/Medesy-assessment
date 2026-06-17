@@ -10,3 +10,10 @@ node_modules
 /coverage
 /coverage.json
 
+# OS files
+.DS_Store
+
+# Echidna / crytic-export (generated)
+/crytic-export
+/echidna-corpus
+
