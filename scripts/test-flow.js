@@ -1,34 +1,29 @@
 require('dotenv').config();
-const { ethers } = require('ethers');
 
 const config = require('../src/config');
 const WalletService = require('../src/services/WalletService');
 const RelayerService = require('../src/services/RelayerService');
-const RankService = require('../src/services/RankService');
-
-const CONTRACT_ABI = [
-    "function recordActivity(address user, uint256 points) external",
-    "function getRank(address user) external view returns (string memory)",
-    "function getUserProfile(address user) external view returns (uint256 score, uint256 actions, uint256 lastActive, string memory rank)"
-];
+const ActivityService = require('../src/services/ActivityService');
+const { hashActivity } = require('../src/lib/hash');
+const { ACTIVITY_TRACKER_ABI } = require('../src/abi');
 
 async function testFlow() {
     console.log("Starting End-to-End Test Flow\n");
-    
+
     // Initialize services
     const walletService = new WalletService();
     const relayerService = new RelayerService(
         config.CONTRACT_ADDRESS,
-        CONTRACT_ABI,
+        ACTIVITY_TRACKER_ABI,
         config.RPC_URL,
         config.RELAYER_PRIVATE_KEY
     );
-    const rankService = new RankService(
+    const activityService = new ActivityService(
         config.CONTRACT_ADDRESS,
-        CONTRACT_ABI,
+        ACTIVITY_TRACKER_ABI,
         config.RPC_URL
     );
-    
+
     // Test 1: Create users
     console.log("Test 1: Creating test users...");
     const users = [
@@ -36,65 +31,68 @@ async function testFlow() {
         { userId: 'bob', name: 'Bob' },
         { userId: 'charlie', name: 'Charlie' }
     ];
-    
+
     const wallets = users.map(user => {
         const wallet = walletService.generateWallet(user.userId);
         console.log(`Created wallet for ${user.name}: ${wallet.address}`);
         return { ...user, wallet };
     });
-    
+
     console.log("");
-    
-    // Test 2: Record activities
-    console.log("Test 2: Recording activities...");
-    
+
+    // Test 2: Anchor activities (hashes are anchored under the relayer address)
+    console.log("Test 2: Anchoring activities...");
+
     const activities = [
-        { user: wallets[0], action: 'LOGIN', points: 5 },
-        { user: wallets[0], action: 'APPOINTMENT_CREATED', points: 20 },
-        { user: wallets[0], action: 'APPOINTMENT_FULFILLED', points: 10 },
-        { user: wallets[1], action: 'LOGIN', points: 5 },
-        { user: wallets[1], action: 'ARTICLES_READ', points: 5 },
-        { user: wallets[2], action: 'PRESCRIPTION_COLLECTED', points: 25 }
+        { user: wallets[0], activityType: 'LOGIN' },
+        { user: wallets[0], activityType: 'APPOINTMENT_CREATED' },
+        { user: wallets[0], activityType: 'APPOINTMENT_FULFILLED' },
+        { user: wallets[1], activityType: 'LOGIN' },
+        { user: wallets[1], activityType: 'ARTICLES_READ' },
+        { user: wallets[2], activityType: 'PRESCRIPTION_COLLECTED' }
     ];
-    
-    for (const activity of activities) {
-        const result = await relayerService.recordActivity(
-            activity.user.wallet.address,
-            activity.points
-        );
-        
+
+    for (const a of activities) {
+        const record = {
+            userId: a.user.userId,
+            activityType: a.activityType,
+            points: config.POINTS[a.activityType] ?? 10,
+            timestamp: Date.now(),
+            nonce: Math.floor(Math.random() * 1e9)
+        };
+        const result = await relayerService.anchorActivity(hashActivity(record));
+
         if (result.success) {
-            console.log(`${activity.user.name} - ${activity.action} (+${activity.points} points)`);
+            console.log(`${a.user.name} - ${a.activityType} -> ${result.activityHash}`);
         } else {
             console.log(`Failed: ${result.error}`);
         }
-        
+
         // Small delay to avoid nonce issues
         await new Promise(resolve => setTimeout(resolve, 2000));
     }
-    
+
     console.log("");
-    
-    // Test 3: Check ranks
-    console.log("Test 3: Checking user ranks...");
-    
-    for (const user of wallets) {
-        const profile = await rankService.getUserProfile(user.wallet.address);
-        console.log(`${user.name}:`);
-        console.log(`Rank: ${profile.rank}`);
-        console.log(`Score: ${profile.score} points`);
-        console.log(`Actions: ${profile.actions}`);
-        console.log("");
-    }
-    
+
+    // Test 3: Read back anchored activities (all under the relayer address)
+    console.log("Test 3: Reading anchored activities...");
+    const address = relayerService.anchorAddress;
+    const count = await activityService.getActivityCount(address);
+    console.log(`Total activities anchored under relayer ${address}: ${count}`);
+    const recent = await activityService.getActivities(address, Math.max(0, count - 6), count);
+    recent.forEach((act, i) => {
+        console.log(`  [${i}] ${act.date} -> ${act.activityHash}`);
+    });
+
     // Test 4: Gas estimation
     console.log("");
     console.log("Test 4: Gas Cost Analysis");
-    const gasEstimate = await relayerService.estimateGas(wallets[0].wallet.address, 10);
-    console.log(`Single activity gas estimate: ${gasEstimate}`);
-    
+    const sampleHash = hashActivity({ userId: 'sample', activityType: 'LOGIN', points: 5, timestamp: Date.now(), nonce: 1 });
+    const gasEstimate = await relayerService.estimateGas(sampleHash);
+    console.log(`Single anchorActivity gas estimate: ${gasEstimate}`);
+
     const relayerBalance = await relayerService.getBalance();
-    console.log(`Relayer remaining balance: ${relayerBalance} MATIC`);
+    console.log(`Relayer remaining balance: ${relayerBalance}`);
 }
 
 // Run test
