@@ -1,0 +1,9 @@
+# echidna.yaml
+# Test target: The name of your test contract
+testMode: assertion      # Options: assertion, property
+testLimit: 50000         # Number of transaction sequences to generate
+seqLen: 100              # Maximum transactions in a single sequence
+shrinkLimit: 5000        # Number of attempts to shrink a failing sequence
+coverage: true           # Enable coverage reporting
+corpusDir: "echidna-corpus"  # Directory to save and load fuzzing corpus for later runs
+estimateGas: true        # Report gas consumption for transactions
