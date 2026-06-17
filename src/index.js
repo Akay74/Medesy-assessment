@@ -1,31 +1,22 @@
 const express = require('express');
 const WalletService = require('./services/WalletService');
 const RelayerService = require('./services/RelayerService');
-const RankService = require('./services/RankService');
+const ActivityService = require('./services/ActivityService');
+const { hashActivity, hashIdentity } = require('./lib/hash');
+const { ACTIVITY_TRACKER_ABI } = require('./abi');
 const config = require('./config');
-
-// Contract ABI (only required functions)
-const CONTRACT_ABI = [
-    "function recordActivity(address user, uint256 points) external",
-    "function getRank(address user) external view returns (string memory)",
-    "function getRankLevel(address user) external view returns (uint8)",
-    "function getUserProfile(address user) external view returns (uint256 score, uint256 actions, uint256 lastActive, string memory rank)",
-    "function hasRank(address user, uint8 requiredRank) external view returns (bool)",
-    "function activityScores(address) external view returns (uint256)",
-    "event ActivityRecorded(address indexed user, uint256 points, uint256 newTotal, uint256 timestamp)"
-];
 
 // Initialize services
 const walletService = new WalletService();
 const relayerService = new RelayerService(
     config.CONTRACT_ADDRESS,
-    CONTRACT_ABI,
+    ACTIVITY_TRACKER_ABI,
     config.RPC_URL,
     config.RELAYER_PRIVATE_KEY
 );
-const rankService = new RankService(
+const activityService = new ActivityService(
     config.CONTRACT_ADDRESS,
-    CONTRACT_ABI,
+    ACTIVITY_TRACKER_ABI,
     config.RPC_URL
 );
 
@@ -36,20 +27,20 @@ app.use(express.json());
 // API Endpoints
 
 /**
- * Create new user (generates wallet)
+ * Create new user (generates a deterministic off-chain wallet)
  * POST /users
  * Body: { userId: string, name: string }
  */
 app.post('/users', (req, res) => {
     try {
         const { userId, name } = req.body;
-        
+
         if (!userId) {
             return res.status(400).json({ error: 'userId is required' });
         }
 
         const wallet = walletService.generateWallet(userId);
-        
+
         res.json({
             success: true,
             user: {
@@ -65,41 +56,42 @@ app.post('/users', (req, res) => {
 });
 
 /**
- * Record user activity
+ * Record (anchor) a user activity on-chain as a hash.
  * POST /activity
  * Body: { userId: string, activityType: string, points?: number }
+ *
+ * The full activity object stays off-chain; only its keccak-256 hash is
+ * anchored. NOTE: anchored under the relayer address, not the user's wallet
+ * (see RelayerService attribution caveat).
  */
 app.post('/activity', async (req, res) => {
     try {
         const { userId, activityType, points } = req.body;
-        
+
         if (!userId || !activityType) {
             return res.status(400).json({ error: 'userId and activityType required' });
         }
 
-        // Get user's wallet
         const wallet = walletService.getWallet(userId);
         if (!wallet) {
             return res.status(404).json({ error: 'User not found. Create user first.' });
         }
 
-        // Determine points
-        const activityPoints = points || config.POINTS[activityType.toUpperCase()] || 10;
+        // Build the off-chain activity record and its on-chain fingerprint.
+        const activity = {
+            userId,
+            activityType,
+            points: points ?? config.POINTS[activityType.toUpperCase()] ?? 10,
+            timestamp: Date.now(),
+            nonce: Math.floor(Math.random() * 1e9)
+        };
+        const activityHash = hashActivity(activity);
 
-        // Record on-chain
-        const result = await relayerService.recordActivity(
-            wallet.address,
-            activityPoints
-        );
+        const result = await relayerService.anchorActivity(activityHash);
 
         res.json({
             success: result.success,
-            activity: {
-                userId,
-                activityType,
-                points: activityPoints,
-                walletAddress: wallet.address
-            },
+            activity: { ...activity, walletAddress: wallet.address, activityHash },
             transaction: result
         });
     } catch (error) {
@@ -108,25 +100,52 @@ app.post('/activity', async (req, res) => {
 });
 
 /**
- * Get user rank and profile
- * GET /users/:userId/rank
+ * Anchor a one-time identity commitment hash.
+ * POST /identity
+ * Body: { userId: string, identity: object }
  */
-app.get('/users/:userId/rank', async (req, res) => {
+app.post('/identity', async (req, res) => {
+    try {
+        const { userId, identity } = req.body;
+
+        if (!userId || !identity) {
+            return res.status(400).json({ error: 'userId and identity required' });
+        }
+
+        const wallet = walletService.getWallet(userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found. Create user first.' });
+        }
+
+        const identityHash = hashIdentity(identity);
+        const result = await relayerService.anchorIdentity(identityHash);
+
+        res.json({ success: result.success, identityHash, transaction: result });
+    } catch (error) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
+/**
+ * Get anchored activity history.
+ * GET /users/:userId/activities
+ *
+ * Reads from the relayer's address (where anchors land), not the user wallet.
+ */
+app.get('/users/:userId/activities', async (req, res) => {
     try {
         const { userId } = req.params;
-        
+
         const wallet = walletService.getWallet(userId);
         if (!wallet) {
             return res.status(404).json({ error: 'User not found' });
         }
 
-        const profile = await rankService.getUserProfile(wallet.address);
-        
-        res.json({
-            success: true,
-            userId,
-            profile
-        });
+        const address = relayerService.anchorAddress;
+        const count = await activityService.getActivityCount(address);
+        const activities = await activityService.getActivities(address);
+
+        res.json({ success: true, userId, count, activities });
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
