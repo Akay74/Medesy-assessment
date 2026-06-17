@@ -16,8 +16,11 @@ module.exports = {
     
     // API Configuration
     PORT: process.env.PORT || 3000,
-    
-    // Activity Point Values
+
+    // Off-chain activity metadata. These are NOT stored on-chain — the contract
+    // only stores an opaque activity hash. `points` is folded into the hashed
+    // payload as part of the activity fingerprint; any scoring/ranking lives
+    // off-chain. Used to validate activityType and supply a default weight.
     POINTS: {
         LOGIN: 5,
         APPOINTMENT_CREATED: 20,
