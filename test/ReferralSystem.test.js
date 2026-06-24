@@ -167,13 +167,21 @@ describe("ReferralSystem", function () {
       await expect(referralSystem.connect(unauthorized).allocateReward(referrer1.address, 1)).to.be.reverted;
     });
 
-    it("batchAllocateRewards credits multiple and skips zero amounts", async function () {
+    it("batchAllocateRewards credits multiple referrers", async function () {
       await referralSystem.connect(rewarder).batchAllocateRewards(
         [referrer1.address, referrer2.address],
-        [0, ethers.parseEther("5")]
+        [ethers.parseEther("3"), ethers.parseEther("5")]
       );
-      expect(await referralSystem.getRewardBalance(referrer1.address)).to.equal(0);
+      expect(await referralSystem.getRewardBalance(referrer1.address)).to.equal(ethers.parseEther("3"));
       expect(await referralSystem.getRewardBalance(referrer2.address)).to.equal(ethers.parseEther("5"));
+    });
+
+    it("batchAllocateRewards reverts on any zero amount (fail-fast, no partial application)", async function () {
+      await expect(referralSystem.connect(rewarder).batchAllocateRewards(
+        [referrer1.address, referrer2.address],
+        [0, ethers.parseEther("5")]
+      )).to.be.revertedWithCustomError(referralSystem, "InvalidInput");
+      expect(await referralSystem.getRewardBalance(referrer2.address)).to.equal(0);
     });
 
     it("batchAllocateRewards reverts for non-rewarder", async function () {

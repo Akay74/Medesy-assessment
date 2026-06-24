@@ -50,7 +50,8 @@ interface IReferralSystem is GenericErrors {
     /// @notice Credits a single referrer's reward balance. Callable by REWARD_ROLE.
     function allocateReward(address referrer, uint256 amount) external;
 
-    /// @notice Credits multiple referrers' balances. Callable by REWARD_ROLE. Skips zero amounts.
+    /// @notice Credits multiple referrers' balances. Callable by REWARD_ROLE. Fail-fast: reverts on
+    ///         any zero amount (no silent skips), like all batch operations.
     function batchAllocateRewards(address[] calldata referrers, uint256[] calldata amounts) external;
 
     /// @notice Withdraws the caller's entire reward balance. Available even while paused, so

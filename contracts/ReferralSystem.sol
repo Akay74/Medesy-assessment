@@ -132,7 +132,7 @@ contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyG
         if (length != amounts.length) revert NoArrayParity();
 
         for (uint256 i = 0; i < length; i++) {
-            if (amounts[i] == 0) continue; // sparse arrays tolerated in batch
+            if (amounts[i] == 0) revert InvalidInput(); // fail-fast: no silent skips
             _allocateReward(referrers[i], amounts[i]);
         }
     }
