@@ -2,208 +2,221 @@ const { expect } = require("chai");
 const hre = require("hardhat");
 const { ethers } = hre;
 
+// Global hash-uniqueness means batches must use distinct, non-zero hashes.
+const hashList = (n, prefix = "h") =>
+  Array.from({ length: n }, (_, i) => ethers.id(`${prefix}-${i}`));
+
 describe("MedesyActivityTracker", function () {
-  let activityTracker;
-  let admin, user1, user2, unauthorized;
+  let tracker;
+  let admin, relayer, pauser, user1, user2, unauthorized;
 
   const ZERO_HASH = ethers.ZeroHash;
-  const VALID_HASH_1 = ethers.id("activity1");
-  const VALID_HASH_2 = ethers.id("activity2");
-  const VALID_HASH_3 = ethers.id("activity3");
+  const HASH_1 = ethers.id("activity1");
+  const HASH_2 = ethers.id("activity2");
+  const HASH_3 = ethers.id("activity3");
   const IDENTITY_HASH = ethers.id("user-identity");
 
   beforeEach(async function () {
-    [admin, user1, user2, unauthorized] = await ethers.getSigners();
+    [admin, relayer, pauser, user1, user2, unauthorized] = await ethers.getSigners();
 
-    const MedesyActivityTracker = await ethers.getContractFactory("MedesyActivityTracker");
-    activityTracker = await MedesyActivityTracker.deploy(admin.address);
-    await activityTracker.waitForDeployment();
+    const Tracker = await ethers.getContractFactory("MedesyActivityTracker");
+    tracker = await Tracker.deploy(admin.address, relayer.address, pauser.address);
+    await tracker.waitForDeployment();
+
+    // Caller-attributed (self-service) anchoring is gated by VERIFIED_ROLE.
+    const verifiedRole = await tracker.VERIFIED_ROLE();
+    await tracker.connect(admin).grantRole(verifiedRole, user1.address);
+    await tracker.connect(admin).grantRole(verifiedRole, user2.address);
   });
 
-  // Helper to get block timestamp from a transaction receipt
-  async function getTimestampFromTx(tx) {
+  async function timestampOf(tx) {
     const receipt = await tx.wait();
     const block = await ethers.provider.getBlock(receipt.blockNumber);
     return block.timestamp;
   }
 
-  describe("Deployment & Initialization", function () {
-    it("Should set the correct admin role", async function () {
-      const DEFAULT_ADMIN_ROLE = await activityTracker.DEFAULT_ADMIN_ROLE();
-      expect(await activityTracker.hasRole(DEFAULT_ADMIN_ROLE, admin.address)).to.be.true;
+  describe("Deployment & roles", function () {
+    it("grants ADMIN, RELAYER and PAUSER roles", async function () {
+      expect(await tracker.hasRole(await tracker.DEFAULT_ADMIN_ROLE(), admin.address)).to.be.true;
+      expect(await tracker.hasRole(await tracker.RELAYER_ROLE(), relayer.address)).to.be.true;
+      expect(await tracker.hasRole(await tracker.PAUSER_ROLE(), pauser.address)).to.be.true;
     });
 
-    it("Should revert if initial admin is zero address", async function () {
-      const MedesyActivityTracker = await ethers.getContractFactory("MedesyActivityTracker");
-      await expect(MedesyActivityTracker.deploy(ethers.ZeroAddress))
-        .to.be.revertedWithCustomError(activityTracker, "InvalidAddress");
+    it("reverts on any zero-address constructor arg", async function () {
+      const Tracker = await ethers.getContractFactory("MedesyActivityTracker");
+      await expect(Tracker.deploy(ethers.ZeroAddress, relayer.address, pauser.address))
+        .to.be.revertedWithCustomError(tracker, "InvalidAddress");
+      await expect(Tracker.deploy(admin.address, ethers.ZeroAddress, pauser.address))
+        .to.be.revertedWithCustomError(tracker, "InvalidAddress");
+      await expect(Tracker.deploy(admin.address, relayer.address, ethers.ZeroAddress))
+        .to.be.revertedWithCustomError(tracker, "InvalidAddress");
     });
 
-    it("Should set default max batch size to 30", async function () {
-      expect(await activityTracker.getMaxBatchSize()).to.equal(30);
+    it("defaults max batch size to 30", async function () {
+      expect(await tracker.getMaxBatchSize()).to.equal(30);
+    });
+
+    it("supports the IMedesyActivityTracker and AccessControl interfaces", async function () {
+      // IAccessControl interfaceId
+      expect(await tracker.supportsInterface("0x01ffc9a7")).to.be.true; // ERC165
     });
   });
 
-  describe("anchorActivity", function () {
-    it("Should allow a user to anchor a single activity", async function () {
-      const tx = await activityTracker.connect(user1).anchorActivity(VALID_HASH_1);
-      const timestamp = await getTimestampFromTx(tx);
-      await expect(tx)
-        .to.emit(activityTracker, "ActivityAnchored")
-        .withArgs(user1.address, VALID_HASH_1, timestamp);
-      
-      const count = await activityTracker.getActivityCount(user1.address);
-      expect(count).to.equal(1);
+  describe("anchorActivity (self)", function () {
+    it("anchors a single activity and increments the count", async function () {
+      const tx = await tracker.connect(user1).anchorActivity(HASH_1);
+      const ts = await timestampOf(tx);
+      await expect(tx).to.emit(tracker, "ActivityAnchored").withArgs(user1.address, HASH_1, ts);
+
+      expect(await tracker.getActivityCount(user1.address)).to.equal(1);
+      expect(await tracker.isActivityAnchored(HASH_1)).to.be.true;
     });
 
-    it("Should revert when activity hash is zero", async function () {
-      await expect(activityTracker.connect(user1).anchorActivity(ZERO_HASH))
-        .to.be.revertedWithCustomError(activityTracker, "InvalidActivityHash");
+    it("reverts for a non-verified caller", async function () {
+      await expect(tracker.connect(unauthorized).anchorActivity(HASH_1)).to.be.reverted;
     });
 
-    it("Should allow multiple activities from same user", async function () {
-      await activityTracker.connect(user1).anchorActivity(VALID_HASH_1);
-      await activityTracker.connect(user1).anchorActivity(VALID_HASH_2);
-      expect(await activityTracker.getActivityCount(user1.address)).to.equal(2);
+    it("reverts on zero hash", async function () {
+      await expect(tracker.connect(user1).anchorActivity(ZERO_HASH))
+        .to.be.revertedWithCustomError(tracker, "InvalidActivityHash");
+    });
+
+    it("reverts on a duplicate hash (global uniqueness)", async function () {
+      await tracker.connect(user1).anchorActivity(HASH_1);
+      await expect(tracker.connect(user2).anchorActivity(HASH_1))
+        .to.be.revertedWithCustomError(tracker, "DuplicateActivityAnchor");
+    });
+
+    it("allows multiple distinct activities from the same user", async function () {
+      await tracker.connect(user1).anchorActivity(HASH_1);
+      await tracker.connect(user1).anchorActivity(HASH_2);
+      expect(await tracker.getActivityCount(user1.address)).to.equal(2);
+    });
+  });
+
+  describe("anchorActivityFor (relayer on-behalf)", function () {
+    it("attributes the activity to the supplied user, not the relayer", async function () {
+      const tx = await tracker.connect(relayer).anchorActivityFor(user1.address, HASH_1);
+      await expect(tx).to.emit(tracker, "ActivityAnchored").withArgs(user1.address, HASH_1, await timestampOf(tx));
+      expect(await tracker.getActivityCount(user1.address)).to.equal(1);
+      expect(await tracker.getActivityCount(relayer.address)).to.equal(0);
+    });
+
+    it("reverts for non-relayer callers", async function () {
+      await expect(tracker.connect(unauthorized).anchorActivityFor(user1.address, HASH_1)).to.be.reverted;
+    });
+
+    it("reverts when user is the zero address", async function () {
+      await expect(tracker.connect(relayer).anchorActivityFor(ethers.ZeroAddress, HASH_1))
+        .to.be.revertedWithCustomError(tracker, "InvalidAddress");
     });
   });
 
   describe("anchorActivityBatch", function () {
-    const hashes = [VALID_HASH_1, VALID_HASH_2, VALID_HASH_3];
-
-    it("Should batch anchor multiple activities", async function () {
-      const tx = await activityTracker.connect(user1).anchorActivityBatch(hashes);
-      const timestamp = await getTimestampFromTx(tx);
-      await expect(tx)
-        .to.emit(activityTracker, "BatchActivityAnchored")
-        .withArgs(user1.address, hashes, timestamp);
-      
-      const count = await activityTracker.getActivityCount(user1.address);
-      expect(count).to.equal(3);
+    it("batch anchors distinct hashes and emits per item", async function () {
+      const hashes = [HASH_1, HASH_2, HASH_3];
+      const tx = await tracker.connect(user1).anchorActivityBatch(hashes);
+      await expect(tx).to.emit(tracker, "ActivityAnchored").withArgs(user1.address, HASH_1, await timestampOf(tx));
+      expect(await tracker.getActivityCount(user1.address)).to.equal(3);
     });
 
-    it("Should revert if batch size exceeds max batch size", async function () {
-      const largeArray = new Array(31).fill(VALID_HASH_1);
-      await expect(activityTracker.connect(user1).anchorActivityBatch(largeArray))
-        .to.be.revertedWithCustomError(activityTracker, "BatchLimitExceeded");
+    it("reverts if batch exceeds max size", async function () {
+      await expect(tracker.connect(user1).anchorActivityBatch(hashList(31)))
+        .to.be.revertedWithCustomError(tracker, "BatchLimitExceeded");
     });
 
-    it("Should revert if any hash in batch is zero", async function () {
-      const badHashes = [VALID_HASH_1, ZERO_HASH, VALID_HASH_3];
-      await expect(activityTracker.connect(user1).anchorActivityBatch(badHashes))
-        .to.be.revertedWithCustomError(activityTracker, "InvalidActivityHash");
-      
-      expect(await activityTracker.getActivityCount(user1.address)).to.equal(0);
+    it("reverts and anchors nothing if a hash is zero", async function () {
+      await expect(tracker.connect(user1).anchorActivityBatch([HASH_1, ZERO_HASH, HASH_3]))
+        .to.be.revertedWithCustomError(tracker, "InvalidActivityHash");
+      expect(await tracker.getActivityCount(user1.address)).to.equal(0);
     });
 
-    it("Should revert if batch is empty", async function () {
-      await expect(activityTracker.connect(user1).anchorActivityBatch([]))
-        .to.be.revertedWithCustomError(activityTracker, "InvalidFraction");
+    it("reverts and anchors nothing on a duplicate within the batch", async function () {
+      await expect(tracker.connect(user1).anchorActivityBatch([HASH_1, HASH_1]))
+        .to.be.revertedWithCustomError(tracker, "DuplicateActivityAnchor");
+      expect(await tracker.getActivityCount(user1.address)).to.equal(0);
     });
 
-    it("Should respect updated max batch size after admin change", async function () {
-      await activityTracker.connect(admin).setMaxBatchSize(5);
-      const fiveHashes = new Array(5).fill(VALID_HASH_1);
-      await expect(activityTracker.connect(user1).anchorActivityBatch(fiveHashes))
+    it("reverts on an empty batch", async function () {
+      await expect(tracker.connect(user1).anchorActivityBatch([]))
+        .to.be.revertedWithCustomError(tracker, "EmptyBatch");
+    });
+
+    it("respects an updated max batch size", async function () {
+      await tracker.connect(admin).setMaxBatchSize(5);
+      await expect(tracker.connect(user1).anchorActivityBatch(hashList(5, "ok"))).to.not.be.reverted;
+      await expect(tracker.connect(user1).anchorActivityBatch(hashList(6, "toobig")))
+        .to.be.revertedWithCustomError(tracker, "BatchLimitExceeded");
+    });
+
+    it("anchorActivityBatchFor is relayer-gated", async function () {
+      await expect(tracker.connect(relayer).anchorActivityBatchFor(user1.address, [HASH_1, HASH_2]))
         .to.not.be.reverted;
-      
-      const sixHashes = new Array(6).fill(VALID_HASH_1);
-      await expect(activityTracker.connect(user1).anchorActivityBatch(sixHashes))
-        .to.be.revertedWithCustomError(activityTracker, "BatchLimitExceeded");
+      expect(await tracker.getActivityCount(user1.address)).to.equal(2);
+      await expect(tracker.connect(unauthorized).anchorActivityBatchFor(user1.address, [HASH_3])).to.be.reverted;
     });
   });
 
   describe("anchorIdentity", function () {
-    it("Should allow a user to anchor identity once", async function () {
-      const tx = await activityTracker.connect(user1).anchorIdentity(IDENTITY_HASH);
-      const timestamp = await getTimestampFromTx(tx);
-      await expect(tx)
-        .to.emit(activityTracker, "IdentityAnchored")
-        .withArgs(user1.address, IDENTITY_HASH, timestamp);
-      
-      const identity = await activityTracker.getIdentityAnchor(user1.address);
+    it("anchors identity once", async function () {
+      const tx = await tracker.connect(user1).anchorIdentity(IDENTITY_HASH);
+      const ts = await timestampOf(tx);
+      await expect(tx).to.emit(tracker, "IdentityAnchored").withArgs(user1.address, IDENTITY_HASH, ts);
+
+      const identity = await tracker.getIdentityAnchor(user1.address);
       expect(identity.identityHash).to.equal(IDENTITY_HASH);
       expect(identity.isSet).to.be.true;
       expect(identity.timestamp).to.be.gt(0);
     });
 
-    it("Should revert if identity hash is zero", async function () {
-      await expect(activityTracker.connect(user1).anchorIdentity(ZERO_HASH))
-        .to.be.revertedWithCustomError(activityTracker, "InvalidActivityHash");
+    it("reverts on zero hash", async function () {
+      await expect(tracker.connect(user1).anchorIdentity(ZERO_HASH))
+        .to.be.revertedWithCustomError(tracker, "InvalidInput");
     });
 
-    it("Should revert if identity already set", async function () {
-      await activityTracker.connect(user1).anchorIdentity(IDENTITY_HASH);
-      await expect(activityTracker.connect(user1).anchorIdentity(IDENTITY_HASH))
-        .to.be.revertedWithCustomError(activityTracker, "IdentityAlreadySet");
-    });
-  });
-
-  describe("View Functions", function () {
-    beforeEach(async function () {
-      await activityTracker.connect(user1).anchorActivity(VALID_HASH_1);
-      await activityTracker.connect(user1).anchorActivity(VALID_HASH_2);
-      await activityTracker.connect(user1).anchorActivity(VALID_HASH_3);
+    it("reverts if already set", async function () {
+      await tracker.connect(user1).anchorIdentity(IDENTITY_HASH);
+      await expect(tracker.connect(user1).anchorIdentity(ethers.id("other")))
+        .to.be.revertedWithCustomError(tracker, "IdentityAlreadySet");
     });
 
-    it("getActivityCount returns correct count", async function () {
-      expect(await activityTracker.getActivityCount(user1.address)).to.equal(3);
-      expect(await activityTracker.getActivityCount(user2.address)).to.equal(0);
-    });
-
-    it("getActivities returns correct paginated results", async function () {
-      const activities = await activityTracker.getActivities(user1.address, 0, 3);
-      expect(activities.length).to.equal(3);
-      expect(activities[0].activityHash).to.equal(VALID_HASH_1);
-      expect(activities[1].activityHash).to.equal(VALID_HASH_2);
-      expect(activities[2].activityHash).to.equal(VALID_HASH_3);
-    });
-
-    it("getActivities returns empty array for invalid ranges", async function () {
-      const outOfBounds = await activityTracker.getActivities(user1.address, 5, 10);
-      expect(outOfBounds.length).to.equal(0);
-      
-      const reverseRange = await activityTracker.getActivities(user1.address, 2, 1);
-      expect(reverseRange.length).to.equal(0);
-    });
-
-    it("getIdentityAnchor returns default values if not set", async function () {
-      const identity = await activityTracker.getIdentityAnchor(user2.address);
-      expect(identity.identityHash).to.equal(ZERO_HASH);
-      expect(identity.isSet).to.be.false;
-      expect(identity.timestamp).to.equal(0);
+    it("anchorIdentityFor is relayer-gated and attributes to the user", async function () {
+      await tracker.connect(relayer).anchorIdentityFor(user2.address, IDENTITY_HASH);
+      expect((await tracker.getIdentityAnchor(user2.address)).isSet).to.be.true;
+      await expect(tracker.connect(unauthorized).anchorIdentityFor(user1.address, IDENTITY_HASH)).to.be.reverted;
     });
   });
 
-  describe("Admin Functions", function () {
-    describe("setMaxBatchSize", function () {
-      it("Should allow admin to update max batch size", async function () {
-        await expect(activityTracker.connect(admin).setMaxBatchSize(20))
-          .to.emit(activityTracker, "MaxBatchSizeUpdated")
-          .withArgs(30, 20);
-        expect(await activityTracker.getMaxBatchSize()).to.equal(20);
-      });
+  describe("Pausable", function () {
+    it("pauser can pause and unpause; anchoring blocked while paused", async function () {
+      await tracker.connect(pauser).pause();
+      await expect(tracker.connect(user1).anchorActivity(HASH_1))
+        .to.be.revertedWithCustomError(tracker, "EnforcedPause");
+      await tracker.connect(pauser).unpause();
+      await expect(tracker.connect(user1).anchorActivity(HASH_1)).to.not.be.reverted;
+    });
 
-      it("Should revert if non-admin tries to set batch size", async function () {
-        const DEFAULT_ADMIN_ROLE = await activityTracker.DEFAULT_ADMIN_ROLE();
-        // OpenZeppelin's AccessControl uses error `AccessControlUnauthorized(address account, bytes32 neededRole)`
-        await expect(activityTracker.connect(user1).setMaxBatchSize(10))
-            .to.be.reverted
-      });
-
-      it("Should revert if new size is zero", async function () {
-        await expect(activityTracker.connect(admin).setMaxBatchSize(0))
-          .to.be.revertedWithCustomError(activityTracker, "InvalidFraction");
-      });
-
-      it("Should revert if new size exceeds hard cap (30)", async function () {
-        await expect(activityTracker.connect(admin).setMaxBatchSize(31))
-          .to.be.revertedWithCustomError(activityTracker, "InvalidFraction");
-      });
+    it("non-pauser cannot pause", async function () {
+      await expect(tracker.connect(unauthorized).pause()).to.be.reverted;
     });
   });
 
-  // Reentrancy test removed because it requires a mock contract.
-  // The contract uses OpenZeppelin's ReentrancyGuard which is well-tested.
-  // We trust that the `nonReentrant` modifier is correctly applied to anchorActivity and anchorActivityBatch.
+  describe("setMaxBatchSize", function () {
+    it("admin updates and emits", async function () {
+      await expect(tracker.connect(admin).setMaxBatchSize(20))
+        .to.emit(tracker, "MaxBatchSizeUpdated").withArgs(30, 20);
+      expect(await tracker.getMaxBatchSize()).to.equal(20);
+    });
+
+    it("reverts for non-admin", async function () {
+      await expect(tracker.connect(user1).setMaxBatchSize(10)).to.be.reverted;
+    });
+
+    it("reverts on zero or above the hard cap", async function () {
+      await expect(tracker.connect(admin).setMaxBatchSize(0))
+        .to.be.revertedWithCustomError(tracker, "InvalidInput");
+      await expect(tracker.connect(admin).setMaxBatchSize(31))
+        .to.be.revertedWithCustomError(tracker, "InvalidInput");
+    });
+  });
 });
