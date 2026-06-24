@@ -27,6 +27,7 @@ interface IReferralSystem is GenericErrors {
     event RewardTokenSet(address indexed token);
 
     /// @notice Emitted when the reward pool is funded.
+    /// @param amount Tokens actually received by the pool (net of any transfer fee).
     event RewardPoolDeposited(address indexed depositor, uint256 amount);
 
     /// @notice Emitted when the maximum batch size is changed by admin.
@@ -58,7 +59,8 @@ interface IReferralSystem is GenericErrors {
     ///         already-earned rewards are never trapped.
     function claimRewards() external;
 
-    /// @notice Transfers `amount` reward tokens from the caller into the reward pool.
+    /// @notice Pulls `amount` reward tokens from the caller into the reward pool. The pool is
+    ///         credited with (and the event reports) the amount actually received.
     function depositRewardPool(uint256 amount) external;
 
     // Administration

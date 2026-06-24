@@ -269,6 +269,26 @@ describe("ReferralSystem", function () {
       await expect(referralSystem.connect(user1).depositRewardPool(0))
         .to.be.revertedWithCustomError(referralSystem, "InvalidInput");
     });
+
+    it("credits and reports the actually-received amount for a fee-on-transfer token", async function () {
+      const Fee = await ethers.getContractFactory("FeeOnTransferERC20");
+      const feeToken = await Fee.deploy();
+      await feeToken.waitForDeployment();
+
+      const ReferralSystem = await ethers.getContractFactory("ReferralSystem");
+      const rs = await ReferralSystem.deploy(admin.address, rewarder.address, relayer.address, await feeToken.getAddress());
+      await rs.waitForDeployment();
+
+      const amount = ethers.parseEther("1000");
+      const received = amount - (amount * 100n) / 10000n; // 1% fee burned on transfer
+      await feeToken.mint(user1.address, amount);
+      await feeToken.connect(user1).approve(await rs.getAddress(), amount);
+
+      await expect(rs.connect(user1).depositRewardPool(amount))
+        .to.emit(rs, "RewardPoolDeposited")
+        .withArgs(user1.address, received);
+      expect(await rs.getRewardPoolBalance()).to.equal(received);
+    });
   });
 
   describe("Pausable", function () {

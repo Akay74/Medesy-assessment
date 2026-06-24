@@ -155,8 +155,12 @@ contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyG
     /// @inheritdoc IReferralSystem
     function depositRewardPool(uint256 amount) external nonReentrant {
         if (amount == 0) revert InvalidInput();
+        // Measure the actual delta so the event is correct for fee-on-transfer/rebasing
+        // tokens (solvency already reads balanceOf at allocation time).
+        uint256 balanceBefore = _rewardToken.balanceOf(address(this));
         _rewardToken.safeTransferFrom(msg.sender, address(this), amount);
-        emit RewardPoolDeposited(msg.sender, amount);
+        uint256 received = _rewardToken.balanceOf(address(this)) - balanceBefore;
+        emit RewardPoolDeposited(msg.sender, received);
     }
 
     // ----------------------------- Administration ----------------------------
