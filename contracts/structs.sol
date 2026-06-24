@@ -1,18 +1,13 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.17;
+pragma solidity ^0.8.20;
 
 /**
  * @title SharedStructs
  * @notice Common data structures used across multiple contracts.
- * @dev Follows Polytrade pattern of centralising struct definitions.
+ * @dev Activity history is no longer stored on-chain (it is reconstructed from
+ *      `ActivityAnchored` events); only the one-time identity anchor is persisted.
  */
 library SharedStructs {
-    /// @notice Represents a single anchored activity.
-    struct Activity {
-        uint256 timestamp;   ///< Block timestamp when activity was anchored.
-        bytes32 activityHash; ///< Hash of the off-chain activity data.
-    }
-
     /// @notice Identity anchoring record.
     struct IdentityAnchor {
         bytes32 identityHash; ///< Hash of identity document or commitment.
