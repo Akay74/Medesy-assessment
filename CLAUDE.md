@@ -47,7 +47,7 @@ npm run dev      # nodemon (auto-reload)
 
 Fuzzing & monitoring (optional):
 ```bash
-echidna .                        # Echidna property fuzzing; config in echidna.yaml, props in test/*.t.sol
+echidna test/MedesyActivityTracker.t.sol --contract TestMedesyActivityTracker --config echidna.yaml   # property fuzzing
 docker compose up                # Prometheus (:9090) + Grafana (:3000) stack
 ```
 
