@@ -33,10 +33,11 @@ Note: `npm test` runs `node scripts/test-flow.js` — a live-network integration
 
 Deployment (Polygon Amoy as configured):
 ```bash
-npx hardhat run scripts/deploy-activity.js --network polygonAmoy   # ctor: (admin, relayer, pauser)
-npx hardhat run scripts/deploy-referral.js --network polygonAmoy   # ctor: (admin, rewarder, rewardToken)
+npm run deploy            # deploys both (activity then referral)
+npm run deploy:activity   # ctor: (admin, relayer, pauser)
+npm run deploy:referral   # ctor: (admin, rewarder, relayer, rewardToken)
 ```
-Both deploy scripts have hardcoded `0x...` placeholder addresses that must be edited before running. The `npm run deploy` script points at a non-existent `scripts/deploy.js` and is broken — use the explicit scripts above.
+Each maps to `hardhat run scripts/deploy-*.js --network polygonAmoy`. Both deploy scripts have hardcoded `0x...` placeholder addresses that must be edited before running.
 
 Backend:
 ```bash
