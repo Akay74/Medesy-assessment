@@ -3,12 +3,12 @@ const { ethers } = require('ethers');
 /**
  * ActivityService - read-only on-chain queries against MedesyActivityTracker.
  *
- * Replaces the former RankService: the current contract has NO points, scores,
- * or ranks. It stores append-only activity hashes and a one-time identity hash
- * per address. Read-only, so no gas cost.
+ * The contract has no points/ranks and no on-chain activity list. It exposes a
+ * per-user count and a global hash-uniqueness check; full history is read from
+ * `ActivityAnchored` event logs. Read-only, so no gas cost.
  *
- * Note: pass the relayer address here, not a per-user wallet — anchors are
- * attributed to the relayer (see RelayerService attribution caveat).
+ * Pass the user's own wallet address here — the relayer anchors via the
+ * on-behalf `*For` functions, so proofs are attributed to the user.
  */
 class ActivityService {
     constructor(contractAddress, contractABI, providerUrl) {
@@ -20,27 +20,32 @@ class ActivityService {
         );
     }
 
-    /** Total number of activities anchored by `address`. */
+    /** Total number of activities attributed to `address`. */
     async getActivityCount(address) {
         const count = await this.contract.getActivityCount(address);
         return Number(count);
     }
 
-    /**
-     * Paginated activities for `address`.
-     * @returns {Array<{timestamp:number, activityHash:string, date:string}>}
-     */
-    async getActivities(address, startIndex = 0, endIndex) {
-        if (endIndex === undefined) {
-            endIndex = await this.getActivityCount(address);
-        }
-        if (endIndex <= startIndex) return [];
+    /** Whether a specific hash has ever been anchored (global uniqueness). */
+    async isActivityAnchored(activityHash) {
+        return this.contract.isActivityAnchored(activityHash);
+    }
 
-        const activities = await this.contract.getActivities(address, startIndex, endIndex);
-        return activities.map((a) => ({
-            timestamp: Number(a.timestamp),
-            activityHash: a.activityHash,
-            date: new Date(Number(a.timestamp) * 1000).toISOString()
+    /**
+     * Activity history for `address`, reconstructed from ActivityAnchored events.
+     * @param {string} address
+     * @param {number} [fromBlock=0]
+     * @returns {Array<{activityHash:string, timestamp:number, date:string, blockNumber:number, txHash:string}>}
+     */
+    async getActivities(address, fromBlock = 0) {
+        const filter = this.contract.filters.ActivityAnchored(address);
+        const logs = await this.contract.queryFilter(filter, fromBlock, 'latest');
+        return logs.map((log) => ({
+            activityHash: log.args.activityHash,
+            timestamp: Number(log.args.timestamp),
+            date: new Date(Number(log.args.timestamp) * 1000).toISOString(),
+            blockNumber: log.blockNumber,
+            txHash: log.transactionHash
         }));
     }
 

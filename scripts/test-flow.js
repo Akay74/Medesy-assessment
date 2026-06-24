@@ -40,7 +40,7 @@ async function testFlow() {
 
     console.log("");
 
-    // Test 2: Anchor activities (hashes are anchored under the relayer address)
+    // Test 2: Anchor activities on behalf of each user (attributed to the user)
     console.log("Test 2: Anchoring activities...");
 
     const activities = [
@@ -60,7 +60,7 @@ async function testFlow() {
             timestamp: Date.now(),
             nonce: Math.floor(Math.random() * 1e9)
         };
-        const result = await relayerService.anchorActivity(hashActivity(record));
+        const result = await relayerService.anchorActivity(a.user.wallet.address, hashActivity(record));
 
         if (result.success) {
             console.log(`${a.user.name} - ${a.activityType} -> ${result.activityHash}`);
@@ -74,22 +74,21 @@ async function testFlow() {
 
     console.log("");
 
-    // Test 3: Read back anchored activities (all under the relayer address)
+    // Test 3: Read back anchored activities per user (from event logs)
     console.log("Test 3: Reading anchored activities...");
-    const address = relayerService.anchorAddress;
-    const count = await activityService.getActivityCount(address);
-    console.log(`Total activities anchored under relayer ${address}: ${count}`);
-    const recent = await activityService.getActivities(address, Math.max(0, count - 6), count);
-    recent.forEach((act, i) => {
-        console.log(`  [${i}] ${act.date} -> ${act.activityHash}`);
-    });
+    for (const u of wallets) {
+        const count = await activityService.getActivityCount(u.wallet.address);
+        const list = await activityService.getActivities(u.wallet.address);
+        console.log(`${u.name} (${u.wallet.address}): ${count} activities`);
+        list.forEach((act, i) => console.log(`  [${i}] ${act.date} -> ${act.activityHash}`));
+    }
 
     // Test 4: Gas estimation
     console.log("");
     console.log("Test 4: Gas Cost Analysis");
     const sampleHash = hashActivity({ userId: 'sample', activityType: 'LOGIN', points: 5, timestamp: Date.now(), nonce: 1 });
-    const gasEstimate = await relayerService.estimateGas(sampleHash);
-    console.log(`Single anchorActivity gas estimate: ${gasEstimate}`);
+    const gasEstimate = await relayerService.estimateGas(wallets[0].wallet.address, sampleHash);
+    console.log(`Single anchorActivityFor gas estimate: ${gasEstimate}`);
 
     const relayerBalance = await relayerService.getBalance();
     console.log(`Relayer remaining balance: ${relayerBalance}`);

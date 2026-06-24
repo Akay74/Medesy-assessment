@@ -3,12 +3,11 @@ const { ethers } = require('ethers');
 /**
  * RelayerService - submits anchoring transactions to MedesyActivityTracker.
  *
- * IMPORTANT (attribution caveat): the contract's anchorActivity/anchorIdentity
- * functions record for `msg.sender`. Because every call goes through this single
- * relayer wallet, all anchors are attributed on-chain to the relayer's address,
- * NOT to the individual user. The relayer pays gas (gasless for users), but
- * per-user on-chain attribution is lost. To attribute per user, the contract
- * would need a role-gated `anchorActivityFor(address user, ...)` function.
+ * The relayer wallet holds RELAYER_ROLE and anchors via the on-behalf `*For`
+ * functions, passing the real user's address. The relayer pays gas (gasless for
+ * users) AND each proof is attributed on-chain to the user — correct per-user
+ * attribution, no caveat. (The contract's self-service entrypoints still exist
+ * for users who want to submit their own transactions directly.)
  */
 class RelayerService {
     constructor(contractAddress, contractABI, providerUrl, relayerPrivateKey) {
@@ -23,19 +22,15 @@ class RelayerService {
         console.log(`Relayer initialized: ${this.relayerWallet.address}`);
     }
 
-    /** Address that anchors are attributed to on-chain (the relayer). */
-    get anchorAddress() {
-        return this.relayerWallet.address;
-    }
-
     /**
-     * Anchor a single activity hash.
-     * @param {string} activityHash - bytes32 keccak-256 hash (non-zero)
+     * Anchor a single activity hash on behalf of a user.
+     * @param {string} userAddress - address the proof is attributed to
+     * @param {string} activityHash - bytes32 keccak-256 hash (non-zero, globally unique)
      */
-    async anchorActivity(activityHash) {
+    async anchorActivity(userAddress, activityHash) {
         try {
-            console.log(`Anchoring activity: ${activityHash}`);
-            const tx = await this.contract.anchorActivity(activityHash);
+            console.log(`Anchoring activity for ${userAddress}: ${activityHash}`);
+            const tx = await this.contract.anchorActivityFor(userAddress, activityHash);
             console.log(`Transaction sent: ${tx.hash}`);
 
             const receipt = await tx.wait();
@@ -55,13 +50,14 @@ class RelayerService {
     }
 
     /**
-     * Anchor multiple activity hashes in one transaction.
-     * @param {string[]} activityHashes - up to getMaxBatchSize() (hard cap 30)
+     * Anchor multiple activity hashes for a user in one transaction.
+     * @param {string} userAddress
+     * @param {string[]} activityHashes - up to getMaxBatchSize() (hard cap 30), all distinct
      */
-    async anchorActivityBatch(activityHashes) {
+    async anchorActivityBatch(userAddress, activityHashes) {
         try {
-            console.log(`Anchoring batch of ${activityHashes.length} activities`);
-            const tx = await this.contract.anchorActivityBatch(activityHashes);
+            console.log(`Anchoring batch of ${activityHashes.length} activities for ${userAddress}`);
+            const tx = await this.contract.anchorActivityBatchFor(userAddress, activityHashes);
             const receipt = await tx.wait();
 
             return {
@@ -78,13 +74,14 @@ class RelayerService {
     }
 
     /**
-     * Anchor an identity commitment hash. Can only succeed once per address;
-     * a second call reverts with IdentityAlreadySet.
+     * Anchor a one-time identity commitment hash for a user. A second call for
+     * the same user reverts with IdentityAlreadySet.
+     * @param {string} userAddress
      * @param {string} identityHash - bytes32 keccak-256 hash (non-zero)
      */
-    async anchorIdentity(identityHash) {
+    async anchorIdentity(userAddress, identityHash) {
         try {
-            const tx = await this.contract.anchorIdentity(identityHash);
+            const tx = await this.contract.anchorIdentityFor(userAddress, identityHash);
             const receipt = await tx.wait();
 
             return {
@@ -106,10 +103,10 @@ class RelayerService {
         return ethers.formatEther(balance);
     }
 
-    /** Estimate gas for a single anchorActivity call. */
-    async estimateGas(activityHash) {
+    /** Estimate gas for a single on-behalf anchorActivity call. */
+    async estimateGas(userAddress, activityHash) {
         try {
-            const gasEstimate = await this.contract.anchorActivity.estimateGas(activityHash);
+            const gasEstimate = await this.contract.anchorActivityFor.estimateGas(userAddress, activityHash);
             return gasEstimate.toString();
         } catch (error) {
             console.error('Gas estimation failed:', error.message);

@@ -61,8 +61,8 @@ app.post('/users', (req, res) => {
  * Body: { userId: string, activityType: string, points?: number }
  *
  * The full activity object stays off-chain; only its keccak-256 hash is
- * anchored. NOTE: anchored under the relayer address, not the user's wallet
- * (see RelayerService attribution caveat).
+ * anchored. The relayer anchors on behalf of the user, so the proof is
+ * attributed on-chain to the user's wallet.
  */
 app.post('/activity', async (req, res) => {
     try {
@@ -87,7 +87,7 @@ app.post('/activity', async (req, res) => {
         };
         const activityHash = hashActivity(activity);
 
-        const result = await relayerService.anchorActivity(activityHash);
+        const result = await relayerService.anchorActivity(wallet.address, activityHash);
 
         res.json({
             success: result.success,
@@ -118,7 +118,7 @@ app.post('/identity', async (req, res) => {
         }
 
         const identityHash = hashIdentity(identity);
-        const result = await relayerService.anchorIdentity(identityHash);
+        const result = await relayerService.anchorIdentity(wallet.address, identityHash);
 
         res.json({ success: result.success, identityHash, transaction: result });
     } catch (error) {
@@ -127,10 +127,11 @@ app.post('/identity', async (req, res) => {
 });
 
 /**
- * Get anchored activity history.
+ * Get anchored activity history for a user.
  * GET /users/:userId/activities
  *
- * Reads from the relayer's address (where anchors land), not the user wallet.
+ * Count comes from the on-chain counter; the list is reconstructed from
+ * ActivityAnchored event logs filtered by the user's wallet.
  */
 app.get('/users/:userId/activities', async (req, res) => {
     try {
@@ -141,9 +142,8 @@ app.get('/users/:userId/activities', async (req, res) => {
             return res.status(404).json({ error: 'User not found' });
         }
 
-        const address = relayerService.anchorAddress;
-        const count = await activityService.getActivityCount(address);
-        const activities = await activityService.getActivities(address);
+        const count = await activityService.getActivityCount(wallet.address);
+        const activities = await activityService.getActivities(wallet.address);
 
         res.json({ success: true, userId, count, activities });
     } catch (error) {
