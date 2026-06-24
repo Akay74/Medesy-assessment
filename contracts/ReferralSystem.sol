@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/access/AccessControl.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
@@ -9,63 +10,95 @@ import "./IReferralSystem.sol";
 
 /**
  * @title ReferralSystem
- * @notice Immutable, non-upgradeable referral tracking system with off-chain reward distribution.
- * @dev Implements IReferralSystem with AccessControl, batch limits, and SafeERC20.
+ * @notice Immutable, non-upgradeable referral tracking with off-chain reward calculation
+ *         and on-chain settlement. The reward token is fixed at construction.
+ * @dev AccessControl + Pausable + ReentrancyGuard + SafeERC20.
  * @custom:security-contact See security policy.
  */
-contract ReferralSystem is IReferralSystem, AccessControl, ReentrancyGuard {
+contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    /// @notice Hard cap for batch operations (Polytrade standard).
+    /// @notice Hard cap for batch operations.
     uint256 public constant MAX_BATCH_SIZE_LIMIT = 30;
 
-    /// @notice Role authorised to allocate rewards (typically backend).
+    /// @notice Role authorised to allocate rewards (backend reward engine).
     bytes32 public constant REWARD_ROLE = keccak256("REWARD_ROLE");
 
-    /// @notice Role authorised to register users (optional, can be same as admin or backend).
-    bytes32 public constant REGISTRAR_ROLE = keccak256("REGISTRAR_ROLE");
+    /// @notice Role authorised to register referrals on behalf of users (backend relayer).
+    bytes32 public constant RELAYER_ROLE = keccak256("RELAYER_ROLE");
 
-    /// @notice Default admin role (manages roles and batch size).
+    /// @notice Role allowed to self-register a referrer (caller-attributed). Vetted addresses
+    ///         only; a verified caller can only set its own referrer, never another user's.
+    bytes32 public constant VERIFIED_ROLE = keccak256("VERIFIED_ROLE");
+
+    /// @notice Role authorised to pause/unpause.
+    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
+
+    /// @notice Default admin role (manages roles, batch registration, batch size).
     bytes32 public constant ADMIN_ROLE = DEFAULT_ADMIN_ROLE;
 
-    /// @dev Mapping from user address to referrer address (immutable once set).
+    /// @dev ERC20 token used for rewards (fixed at construction).
+    IERC20 private immutable _rewardToken;
+
+    /// @dev Immutable user→referrer registry.
     mapping(address => address) private _userToReferrer;
 
-    /// @dev Accumulated rewards per referrer (in token smallest units).
+    /// @dev Pending unclaimed rewards per referrer.
     mapping(address => uint256) private _rewards;
 
-    /// @dev ERC20 token used for rewards.
-    IERC20 private _rewardToken;
+    /// @dev Number of users registered under each referrer.
+    mapping(address => uint256) private _referralCounts;
 
-    /// @dev Current maximum batch size (adjustable by admin, never exceeds MAX_BATCH_SIZE_LIMIT).
+    /// @dev Current maximum batch size (admin-adjustable, never above MAX_BATCH_SIZE_LIMIT).
     uint256 private _maxBatchSize;
 
-    /// @notice Initialises the referral system with token and admin.
-    /// @param rewardTokenAddress Address of the ERC20 reward token.
-    /// @param initialAdmin Address that will receive DEFAULT_ADMIN_ROLE and REGISTRAR_ROLE.
-    constructor(address rewardTokenAddress, address initialAdmin) {
-        if (rewardTokenAddress == address(0) || initialAdmin == address(0)) revert InvalidAddress();
-        _rewardToken = IERC20(rewardTokenAddress);
+    /// @notice Initialises roles and the (immutable) reward token.
+    /// @param initialAdmin Receives DEFAULT_ADMIN_ROLE and PAUSER_ROLE.
+    /// @param initialRewarder Receives REWARD_ROLE (backend reward engine key).
+    /// @param initialRelayer Receives RELAYER_ROLE (backend registration key).
+    /// @param rewardToken_ Address of the ERC20 reward token.
+    constructor(address initialAdmin, address initialRewarder, address initialRelayer, address rewardToken_) {
+        if (
+            initialAdmin == address(0) ||
+            initialRewarder == address(0) ||
+            initialRelayer == address(0) ||
+            rewardToken_ == address(0)
+        ) {
+            revert InvalidAddress();
+        }
+        _rewardToken = IERC20(rewardToken_);
         _grantRole(ADMIN_ROLE, initialAdmin);
-        _grantRole(REGISTRAR_ROLE, initialAdmin);
-        // Optionally grant REWARD_ROLE to admin, but can be assigned separately.
-        _setRoleAdmin(REWARD_ROLE, ADMIN_ROLE);
-        _setRoleAdmin(REGISTRAR_ROLE, ADMIN_ROLE);
+        _grantRole(PAUSER_ROLE, initialAdmin);
+        _grantRole(REWARD_ROLE, initialRewarder);
+        _grantRole(RELAYER_ROLE, initialRelayer);
         _maxBatchSize = MAX_BATCH_SIZE_LIMIT;
-        emit RewardTokenSet(rewardTokenAddress);
+        emit RewardTokenSet(rewardToken_);
     }
 
-    // ----------------------------- Core Functions -----------------------------
+    // ----------------------------- Registration -----------------------------
 
     /// @inheritdoc IReferralSystem
-    function registerReferral(address user, address referrer) public nonReentrant {
+    function registerReferral(address referrer) external onlyRole(VERIFIED_ROLE) whenNotPaused {
+        _registerReferral(msg.sender, referrer);
+    }
+
+    /// @inheritdoc IReferralSystem
+    function registerReferralFor(address user, address referrer)
+        external
+        onlyRole(RELAYER_ROLE)
+        whenNotPaused
+    {
         _registerReferral(user, referrer);
     }
 
     /// @inheritdoc IReferralSystem
-    function batchRegisterReferral(address[] calldata users, address[] calldata referrers) external nonReentrant {
+    function batchRegisterReferral(address[] calldata users, address[] calldata referrers)
+        external
+        onlyRole(ADMIN_ROLE)
+        whenNotPaused
+    {
         uint256 length = users.length;
-        if (length == 0) revert InvalidFraction();
+        if (length == 0) revert EmptyBatch();
         if (length > _maxBatchSize) revert BatchLimitExceeded();
         if (length != referrers.length) revert NoArrayParity();
 
@@ -74,35 +107,70 @@ contract ReferralSystem is IReferralSystem, AccessControl, ReentrancyGuard {
         }
     }
 
+    // ------------------------------- Rewards --------------------------------
+
     /// @inheritdoc IReferralSystem
-    function batchAddRewards(address[] calldata referrers, uint256[] calldata amounts) external onlyRole(REWARD_ROLE) nonReentrant {
+    function allocateReward(address referrer, uint256 amount) external onlyRole(REWARD_ROLE) whenNotPaused {
+        if (amount == 0) revert InvalidInput();
+        _allocateReward(referrer, amount);
+    }
+
+    /// @inheritdoc IReferralSystem
+    function batchAllocateRewards(address[] calldata referrers, uint256[] calldata amounts)
+        external
+        onlyRole(REWARD_ROLE)
+        whenNotPaused
+    {
         uint256 length = referrers.length;
-        if (length == 0) revert InvalidFraction();
+        if (length == 0) revert EmptyBatch();
         if (length > _maxBatchSize) revert BatchLimitExceeded();
         if (length != amounts.length) revert NoArrayParity();
 
         for (uint256 i = 0; i < length; i++) {
-            address referrer = referrers[i];
-            uint256 amount = amounts[i];
-            if (referrer == address(0)) revert InvalidAddress();
-            if (amount == 0) continue; // Skip zero allocations, but no revert.
-            _rewards[referrer] += amount;
-            emit RewardAllocated(referrer, amount);
+            if (amounts[i] == 0) continue; // sparse arrays tolerated in batch
+            _allocateReward(referrers[i], amounts[i]);
         }
     }
 
     /// @inheritdoc IReferralSystem
-    function claimRewards() external nonReentrant {
+    function claimRewards() external nonReentrant whenNotPaused {
         address referrer = msg.sender;
         uint256 amount = _rewards[referrer];
         if (amount == 0) revert NoRewardsToClaim();
 
-        _rewards[referrer] = 0;
+        _rewards[referrer] = 0; // CEI: effect before interaction
         _rewardToken.safeTransfer(referrer, amount);
-        emit RewardClaimed(referrer, amount);
+        emit RewardsClaimed(referrer, amount);
     }
 
-    // ----------------------------- View Functions -----------------------------
+    /// @inheritdoc IReferralSystem
+    function depositRewardPool(uint256 amount) external nonReentrant {
+        if (amount == 0) revert InvalidInput();
+        _rewardToken.safeTransferFrom(msg.sender, address(this), amount);
+        emit RewardPoolDeposited(msg.sender, amount);
+    }
+
+    // ----------------------------- Administration ----------------------------
+
+    /// @inheritdoc IReferralSystem
+    function pause() external onlyRole(PAUSER_ROLE) {
+        _pause();
+    }
+
+    /// @inheritdoc IReferralSystem
+    function unpause() external onlyRole(PAUSER_ROLE) {
+        _unpause();
+    }
+
+    /// @inheritdoc IReferralSystem
+    function setMaxBatchSize(uint256 newSize) external onlyRole(ADMIN_ROLE) {
+        if (newSize == 0 || newSize > MAX_BATCH_SIZE_LIMIT) revert InvalidInput();
+        uint256 oldSize = _maxBatchSize;
+        _maxBatchSize = newSize;
+        emit MaxBatchSizeUpdated(oldSize, newSize);
+    }
+
+    // ------------------------------ View Functions ----------------------------
 
     /// @inheritdoc IReferralSystem
     function getReferrer(address user) external view returns (address) {
@@ -110,8 +178,18 @@ contract ReferralSystem is IReferralSystem, AccessControl, ReentrancyGuard {
     }
 
     /// @inheritdoc IReferralSystem
-    function getPendingRewards(address referrer) external view returns (uint256) {
+    function getRewardBalance(address referrer) external view returns (uint256) {
         return _rewards[referrer];
+    }
+
+    /// @inheritdoc IReferralSystem
+    function getReferralCount(address referrer) external view returns (uint256) {
+        return _referralCounts[referrer];
+    }
+
+    /// @inheritdoc IReferralSystem
+    function isRegistered(address user) external view returns (bool) {
+        return _userToReferrer[user] != address(0);
     }
 
     /// @inheritdoc IReferralSystem
@@ -120,31 +198,38 @@ contract ReferralSystem is IReferralSystem, AccessControl, ReentrancyGuard {
     }
 
     /// @inheritdoc IReferralSystem
+    function getRewardPoolBalance() external view returns (uint256) {
+        return _rewardToken.balanceOf(address(this));
+    }
+
+    /// @inheritdoc IReferralSystem
     function getMaxBatchSize() external view returns (uint256) {
         return _maxBatchSize;
     }
 
-    // ----------------------------- Admin Functions -----------------------------
-
-    /// @inheritdoc IReferralSystem
-    function setMaxBatchSize(uint256 newSize) external onlyRole(ADMIN_ROLE) {
-        if (newSize == 0 || newSize > MAX_BATCH_SIZE_LIMIT) revert InvalidFraction();
-        uint256 oldSize = _maxBatchSize;
-        _maxBatchSize = newSize;
-        emit MaxBatchSizeUpdated(oldSize, newSize);
+    /// @dev Advertise support for the referral interface alongside AccessControl/ERC165.
+    function supportsInterface(bytes4 interfaceId) public view override(AccessControl) returns (bool) {
+        return interfaceId == type(IReferralSystem).interfaceId || super.supportsInterface(interfaceId);
     }
 
-    // ----------------------------- Internal Helpers -----------------------------
+    // ------------------------------ Internal Helpers --------------------------
 
-    /// @dev Internal function to register a single user-referrer pair.
-    /// @param user Address of the user.
-    /// @param referrer Address of the referrer.
     function _registerReferral(address user, address referrer) internal {
         if (user == address(0) || referrer == address(0)) revert InvalidAddress();
         if (user == referrer) revert SelfReferral();
         if (_userToReferrer[user] != address(0)) revert AlreadyReferralSet();
 
         _userToReferrer[user] = referrer;
-        emit UserRegistered(user, referrer);
+        unchecked {
+            _referralCounts[referrer] += 1;
+        }
+        emit ReferralRegistered(user, referrer);
+    }
+
+    function _allocateReward(address referrer, uint256 amount) internal {
+        if (referrer == address(0)) revert InvalidAddress();
+        uint256 newTotal = _rewards[referrer] + amount;
+        _rewards[referrer] = newTotal;
+        emit RewardsAllocated(referrer, amount, newTotal);
     }
 }

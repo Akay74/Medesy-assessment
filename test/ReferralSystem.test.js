@@ -5,197 +5,245 @@ const { ethers } = hre;
 describe("ReferralSystem", function () {
   let referralSystem;
   let rewardToken;
-  let owner, user1, user2, referrer1, referrer2, unauthorized;
+  let admin, rewarder, relayer, pauser, user1, user2, referrer1, referrer2, unauthorized;
   let testUsers, testReferrers;
-  
-  const REWARD_ROLE = ethers.id("REWARD_ROLE");
-  const REGISTRAR_ROLE = ethers.id("REGISTRAR_ROLE");
 
   beforeEach(async function () {
-    [owner, user1, user2, referrer1, referrer2, unauthorized] = await ethers.getSigners();
-    
-    // Create additional test addresses (non-zero, random)
+    [admin, rewarder, relayer, pauser, user1, user2, referrer1, referrer2, unauthorized] = await ethers.getSigners();
+
     testUsers = [];
     testReferrers = [];
     for (let i = 0; i < 10; i++) {
       testUsers.push(ethers.Wallet.createRandom().address);
       testReferrers.push(ethers.Wallet.createRandom().address);
     }
-    
-    // Deploy mock ERC20 token
+
     const MockERC20 = await ethers.getContractFactory("MockERC20");
     rewardToken = await MockERC20.deploy("Reward Token", "RWD", 18);
     await rewardToken.waitForDeployment();
-    
-    // Deploy ReferralSystem
+
     const ReferralSystem = await ethers.getContractFactory("ReferralSystem");
-    referralSystem = await ReferralSystem.deploy(await rewardToken.getAddress(), owner.address);
+    referralSystem = await ReferralSystem.deploy(admin.address, rewarder.address, relayer.address, await rewardToken.getAddress());
     await referralSystem.waitForDeployment();
-    
-    // Mint tokens to the contract for rewards
+
+    // Fund the reward pool directly for claim tests.
     await rewardToken.mint(await referralSystem.getAddress(), ethers.parseEther("10000"));
+
+    // Self-service registration is gated by VERIFIED_ROLE.
+    const verifiedRole = await referralSystem.VERIFIED_ROLE();
+    await referralSystem.connect(admin).grantRole(verifiedRole, user1.address);
+    await referralSystem.connect(admin).grantRole(verifiedRole, user2.address);
   });
 
   describe("Deployment", function () {
-    it("Should set the correct reward token", async function () {
+    it("sets the (immutable) reward token", async function () {
       expect(await referralSystem.getRewardToken()).to.equal(await rewardToken.getAddress());
     });
 
-    it("Should set the correct admin", async function () {
-      const DEFAULT_ADMIN_ROLE = await referralSystem.DEFAULT_ADMIN_ROLE();
-      expect(await referralSystem.hasRole(DEFAULT_ADMIN_ROLE, owner.address)).to.be.true;
+    it("grants ADMIN/PAUSER to admin, REWARD_ROLE to rewarder, RELAYER_ROLE to relayer", async function () {
+      expect(await referralSystem.hasRole(await referralSystem.DEFAULT_ADMIN_ROLE(), admin.address)).to.be.true;
+      expect(await referralSystem.hasRole(await referralSystem.PAUSER_ROLE(), admin.address)).to.be.true;
+      expect(await referralSystem.hasRole(await referralSystem.REWARD_ROLE(), rewarder.address)).to.be.true;
+      expect(await referralSystem.hasRole(await referralSystem.RELAYER_ROLE(), relayer.address)).to.be.true;
     });
 
-    it("Should grant REGISTRAR_ROLE to admin", async function () {
-      expect(await referralSystem.hasRole(REGISTRAR_ROLE, owner.address)).to.be.true;
+    it("reverts on any zero-address constructor arg", async function () {
+      const ReferralSystem = await ethers.getContractFactory("ReferralSystem");
+      const token = await rewardToken.getAddress();
+      await expect(ReferralSystem.deploy(ethers.ZeroAddress, rewarder.address, relayer.address, token))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidAddress");
+      await expect(ReferralSystem.deploy(admin.address, ethers.ZeroAddress, relayer.address, token))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidAddress");
+      await expect(ReferralSystem.deploy(admin.address, rewarder.address, ethers.ZeroAddress, token))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidAddress");
+      await expect(ReferralSystem.deploy(admin.address, rewarder.address, relayer.address, ethers.ZeroAddress))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidAddress");
     });
   });
 
-  describe("registerReferral", function () {
-    it("Should register a referral correctly", async function () {
-      await expect(referralSystem.connect(owner).registerReferral(user1.address, referrer1.address))
-        .to.emit(referralSystem, "UserRegistered")
+  describe("registerReferral (self-service)", function () {
+    it("registers the caller under a referrer and counts it", async function () {
+      await expect(referralSystem.connect(user1).registerReferral(referrer1.address))
+        .to.emit(referralSystem, "ReferralRegistered")
         .withArgs(user1.address, referrer1.address);
-      
-      const referrer = await referralSystem.getReferrer(user1.address);
-      expect(referrer).to.equal(referrer1.address);
+      expect(await referralSystem.getReferrer(user1.address)).to.equal(referrer1.address);
+      expect(await referralSystem.isRegistered(user1.address)).to.be.true;
+      expect(await referralSystem.getReferralCount(referrer1.address)).to.equal(1);
     });
 
-    it("Should prevent self-referral", async function () {
-      await expect(
-        referralSystem.connect(owner).registerReferral(user1.address, user1.address)
-      ).to.be.revertedWithCustomError(referralSystem, "SelfReferral");
+    it("reverts for a non-verified caller", async function () {
+      await expect(referralSystem.connect(unauthorized).registerReferral(referrer1.address))
+        .to.be.reverted;
     });
 
-    it("Should prevent double registration", async function () {
-      await referralSystem.connect(owner).registerReferral(user1.address, referrer1.address);
-      await expect(
-        referralSystem.connect(owner).registerReferral(user1.address, referrer2.address)
-      ).to.be.revertedWithCustomError(referralSystem, "AlreadyReferralSet");
+    it("prevents self-referral", async function () {
+      await expect(referralSystem.connect(user1).registerReferral(user1.address))
+        .to.be.revertedWithCustomError(referralSystem, "SelfReferral");
     });
 
-    it("Should revert if referrer is zero address", async function () {
-      await expect(
-        referralSystem.connect(owner).registerReferral(user1.address, ethers.ZeroAddress)
-      ).to.be.revertedWithCustomError(referralSystem, "InvalidAddress");
+    it("prevents double registration", async function () {
+      await referralSystem.connect(user1).registerReferral(referrer1.address);
+      await expect(referralSystem.connect(user1).registerReferral(referrer2.address))
+        .to.be.revertedWithCustomError(referralSystem, "AlreadyReferralSet");
+    });
+
+    it("reverts on zero referrer", async function () {
+      await expect(referralSystem.connect(user1).registerReferral(ethers.ZeroAddress))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidAddress");
+    });
+  });
+
+  describe("registerReferralFor", function () {
+    it("relayer can register on behalf of a user", async function () {
+      await expect(referralSystem.connect(relayer).registerReferralFor(user1.address, referrer1.address))
+        .to.emit(referralSystem, "ReferralRegistered")
+        .withArgs(user1.address, referrer1.address);
+      expect(await referralSystem.getReferrer(user1.address)).to.equal(referrer1.address);
+      expect(await referralSystem.getReferralCount(referrer1.address)).to.equal(1);
+    });
+
+    it("reverts for non-relayer", async function () {
+      await expect(referralSystem.connect(unauthorized).registerReferralFor(user1.address, referrer1.address))
+        .to.be.reverted;
+    });
+
+    it("enforces the same invariants as registerReferral", async function () {
+      await expect(referralSystem.connect(relayer).registerReferralFor(user1.address, user1.address))
+        .to.be.revertedWithCustomError(referralSystem, "SelfReferral");
+      await referralSystem.connect(relayer).registerReferralFor(user1.address, referrer1.address);
+      await expect(referralSystem.connect(relayer).registerReferralFor(user1.address, referrer2.address))
+        .to.be.revertedWithCustomError(referralSystem, "AlreadyReferralSet");
+    });
+
+    it("is blocked while paused", async function () {
+      await referralSystem.connect(admin).pause();
+      await expect(referralSystem.connect(relayer).registerReferralFor(user1.address, referrer1.address))
+        .to.be.revertedWithCustomError(referralSystem, "EnforcedPause");
     });
   });
 
   describe("batchRegisterReferral", function () {
-    it("Should batch register multiple referrals", async function () {
-      // Use 5 non-zero addresses
-      const usersBatch = testUsers.slice(0, 5);
-      const referrersBatch = testReferrers.slice(0, 5);
-      
-      await expect(referralSystem.connect(owner).batchRegisterReferral(usersBatch, referrersBatch))
-        .to.emit(referralSystem, "UserRegistered");
-      
-      for (let i = 0; i < usersBatch.length; i++) {
-        expect(await referralSystem.getReferrer(usersBatch[i])).to.equal(referrersBatch[i]);
+    it("admin can batch register", async function () {
+      const users = testUsers.slice(0, 5);
+      const referrers = testReferrers.slice(0, 5);
+      await expect(referralSystem.connect(admin).batchRegisterReferral(users, referrers))
+        .to.emit(referralSystem, "ReferralRegistered");
+      for (let i = 0; i < users.length; i++) {
+        expect(await referralSystem.getReferrer(users[i])).to.equal(referrers[i]);
       }
     });
 
-    it("Should revert if array lengths mismatch", async function () {
-      const usersBatch = testUsers.slice(0, 3);
-      const referrersBatch = testReferrers.slice(0, 5);
+    it("reverts for non-admin", async function () {
       await expect(
-        referralSystem.connect(owner).batchRegisterReferral(usersBatch, referrersBatch)
-      ).to.be.revertedWithCustomError(referralSystem, "NoArrayParity");
-    });
-
-    it("Should revert if batch exceeds max size (30)", async function () {
-      const largeUsers = new Array(31).fill(user1.address);
-      const largeReferrers = new Array(31).fill(referrer1.address);
-      await expect(
-        referralSystem.connect(owner).batchRegisterReferral(largeUsers, largeReferrers)
-      ).to.be.revertedWithCustomError(referralSystem, "BatchLimitExceeded");
-    });
-  });
-
-  describe("batchAddRewards", function () {
-    beforeEach(async function () {
-      // Register users first
-      await referralSystem.connect(owner).registerReferral(user1.address, referrer1.address);
-      await referralSystem.connect(owner).registerReferral(user2.address, referrer2.address);
-      
-      // Grant REWARD_ROLE to owner
-      await referralSystem.grantRole(REWARD_ROLE, owner.address);
-    });
-
-    it("Should add rewards to referrers", async function () {
-      const amount1 = ethers.parseEther("10");
-      const amount2 = ethers.parseEther("20");
-      
-      await expect(referralSystem.connect(owner).batchAddRewards(
-        [referrer1.address, referrer2.address],
-        [amount1, amount2]
-      ))
-        .to.emit(referralSystem, "RewardAllocated")
-        .withArgs(referrer1.address, amount1)
-        .to.emit(referralSystem, "RewardAllocated")
-        .withArgs(referrer2.address, amount2);
-      
-      expect(await referralSystem.getPendingRewards(referrer1.address)).to.equal(amount1);
-      expect(await referralSystem.getPendingRewards(referrer2.address)).to.equal(amount2);
-    });
-
-    it("Should revert if not called by REWARD_ROLE", async function () {
-      // Use generic revert check because custom error matcher may have issues with inherited errors
-      await expect(
-        referralSystem.connect(unauthorized).batchAddRewards([referrer1.address], [ethers.parseEther("1")])
+        referralSystem.connect(unauthorized).batchRegisterReferral(testUsers.slice(0, 2), testReferrers.slice(0, 2))
       ).to.be.reverted;
     });
 
-    it("Should skip zero amount allocations", async function () {
-      await referralSystem.connect(owner).batchAddRewards(
+    it("reverts on array length mismatch", async function () {
+      await expect(referralSystem.connect(admin).batchRegisterReferral(testUsers.slice(0, 3), testReferrers.slice(0, 5)))
+        .to.be.revertedWithCustomError(referralSystem, "NoArrayParity");
+    });
+
+    it("reverts when exceeding the max batch size", async function () {
+      const users = new Array(31).fill(user1.address);
+      const referrers = new Array(31).fill(referrer1.address);
+      await expect(referralSystem.connect(admin).batchRegisterReferral(users, referrers))
+        .to.be.revertedWithCustomError(referralSystem, "BatchLimitExceeded");
+    });
+  });
+
+  describe("reward allocation", function () {
+    it("allocateReward credits a single referrer with running total", async function () {
+      const amount = ethers.parseEther("10");
+      await expect(referralSystem.connect(rewarder).allocateReward(referrer1.address, amount))
+        .to.emit(referralSystem, "RewardsAllocated")
+        .withArgs(referrer1.address, amount, amount);
+      expect(await referralSystem.getRewardBalance(referrer1.address)).to.equal(amount);
+    });
+
+    it("allocateReward reverts on zero amount and for non-rewarder", async function () {
+      await expect(referralSystem.connect(rewarder).allocateReward(referrer1.address, 0))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidInput");
+      await expect(referralSystem.connect(unauthorized).allocateReward(referrer1.address, 1)).to.be.reverted;
+    });
+
+    it("batchAllocateRewards credits multiple and skips zero amounts", async function () {
+      await referralSystem.connect(rewarder).batchAllocateRewards(
         [referrer1.address, referrer2.address],
-        [ethers.parseEther("0"), ethers.parseEther("5")]
+        [0, ethers.parseEther("5")]
       );
-      expect(await referralSystem.getPendingRewards(referrer1.address)).to.equal(0);
-      expect(await referralSystem.getPendingRewards(referrer2.address)).to.equal(ethers.parseEther("5"));
+      expect(await referralSystem.getRewardBalance(referrer1.address)).to.equal(0);
+      expect(await referralSystem.getRewardBalance(referrer2.address)).to.equal(ethers.parseEther("5"));
+    });
+
+    it("batchAllocateRewards reverts for non-rewarder", async function () {
+      await expect(
+        referralSystem.connect(unauthorized).batchAllocateRewards([referrer1.address], [ethers.parseEther("1")])
+      ).to.be.reverted;
     });
   });
 
   describe("claimRewards", function () {
     beforeEach(async function () {
-      await referralSystem.connect(owner).registerReferral(user1.address, referrer1.address);
-      await referralSystem.grantRole(REWARD_ROLE, owner.address);
-      await referralSystem.connect(owner).batchAddRewards(
-        [referrer1.address],
-        [ethers.parseEther("100")]
-      );
+      await referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("100"));
     });
 
-    it("Should allow referrer to claim rewards", async function () {
-      const initialBalance = await rewardToken.balanceOf(referrer1.address);
-      
+    it("lets a referrer claim their balance", async function () {
+      const before = await rewardToken.balanceOf(referrer1.address);
       await expect(referralSystem.connect(referrer1).claimRewards())
-        .to.emit(referralSystem, "RewardClaimed")
+        .to.emit(referralSystem, "RewardsClaimed")
         .withArgs(referrer1.address, ethers.parseEther("100"));
-      
-      const finalBalance = await rewardToken.balanceOf(referrer1.address);
-      expect(finalBalance - initialBalance).to.equal(ethers.parseEther("100"));
-      expect(await referralSystem.getPendingRewards(referrer1.address)).to.equal(0);
+      const after = await rewardToken.balanceOf(referrer1.address);
+      expect(after - before).to.equal(ethers.parseEther("100"));
+      expect(await referralSystem.getRewardBalance(referrer1.address)).to.equal(0);
     });
 
-    it("Should revert if no rewards to claim", async function () {
+    it("reverts when there is nothing to claim", async function () {
       await expect(referralSystem.connect(referrer2).claimRewards())
         .to.be.revertedWithCustomError(referralSystem, "NoRewardsToClaim");
     });
   });
 
-  describe("Admin Functions", function () {
-    it("Should allow admin to set max batch size", async function () {
-      await expect(referralSystem.connect(owner).setMaxBatchSize(20))
-        .to.emit(referralSystem, "MaxBatchSizeUpdated")
-        .withArgs(30, 20);
+  describe("depositRewardPool", function () {
+    it("pulls tokens into the pool and emits", async function () {
+      const amount = ethers.parseEther("250");
+      await rewardToken.mint(user1.address, amount);
+      await rewardToken.connect(user1).approve(await referralSystem.getAddress(), amount);
+
+      const before = await referralSystem.getRewardPoolBalance();
+      await expect(referralSystem.connect(user1).depositRewardPool(amount))
+        .to.emit(referralSystem, "RewardPoolDeposited")
+        .withArgs(user1.address, amount);
+      expect((await referralSystem.getRewardPoolBalance()) - before).to.equal(amount);
+    });
+
+    it("reverts on zero deposit", async function () {
+      await expect(referralSystem.connect(user1).depositRewardPool(0))
+        .to.be.revertedWithCustomError(referralSystem, "InvalidInput");
+    });
+  });
+
+  describe("Pausable", function () {
+    it("blocks registration and claiming while paused", async function () {
+      await referralSystem.connect(admin).pause();
+      await expect(referralSystem.connect(user1).registerReferral(referrer1.address))
+        .to.be.revertedWithCustomError(referralSystem, "EnforcedPause");
+      await expect(referralSystem.connect(referrer1).claimRewards())
+        .to.be.revertedWithCustomError(referralSystem, "EnforcedPause");
+      await referralSystem.connect(admin).unpause();
+      await expect(referralSystem.connect(user1).registerReferral(referrer1.address)).to.not.be.reverted;
+    });
+  });
+
+  describe("setMaxBatchSize", function () {
+    it("admin updates and emits", async function () {
+      await expect(referralSystem.connect(admin).setMaxBatchSize(20))
+        .to.emit(referralSystem, "MaxBatchSizeUpdated").withArgs(30, 20);
       expect(await referralSystem.getMaxBatchSize()).to.equal(20);
     });
 
-    it("Should revert if non-admin tries to set batch size", async function () {
-      // Use generic revert check to avoid custom error name mismatch
-      await expect(referralSystem.connect(unauthorized).setMaxBatchSize(10))
-        .to.be.reverted;
+    it("reverts for non-admin", async function () {
+      await expect(referralSystem.connect(unauthorized).setMaxBatchSize(10)).to.be.reverted;
     });
   });
 });
