@@ -39,6 +39,10 @@ interface IMedesyActivityTracker is GenericErrors {
     function anchorActivityBatch(bytes32[] calldata activityHashes) external;
 
     /// @notice Anchors a one-time identity hash for the caller. Callable by VERIFIED_ROLE.
+    /// @dev Permanent and immutable: there is no on-chain correction, reset, or admin override
+    ///      (an editable record would defeat the tamper-resistance guarantee). A mistaken anchor
+    ///      is remediated off-chain — the off-chain layer is the source of truth and can, e.g.,
+    ///      re-issue the user a fresh address.
     function anchorIdentity(bytes32 identityHash) external;
 
     // Core Functions (relayer-attributed, RELAYER_ROLE)

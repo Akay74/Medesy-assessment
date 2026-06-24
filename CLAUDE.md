@@ -92,4 +92,5 @@ structs.sol (SharedStructs library — IdentityAnchor only)
 - Solidity `^0.8.20`. MIT license.
 - Revert with the shared custom errors from `GenericErrors`; do not introduce `require` string messages.
 - Keep on-chain data minimal — hashes/attribution/balances only. Never add PII, health data, or off-chain business logic to a contract (this is the core design constraint, see `Medesy_Trust_Architecture.md`).
+- On-chain anchors are **append-only and permanent by design** — identity anchors and referral attribution have no correction/reset/admin-override path (an editable "immutable" record would defeat the tamper-resistance guarantee). Mistaken anchors are remediated off-chain (the off-chain layer is the source of truth; e.g., re-issue the user a fresh address). Do not add such overrides.
 - `.env` holds secrets (`RELAYER_PRIVATE_KEY`, `WALLET_SECRET`, API keys); `.env.example` documents the keys.

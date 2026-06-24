@@ -37,6 +37,8 @@ interface IReferralSystem is GenericErrors {
 
     /// @notice Registers the caller (msg.sender) under `referrer`. Callable by VERIFIED_ROLE;
     ///         self-attributed so a caller can never set another user's referrer. Immutable once set.
+    /// @dev Attribution is permanent by design: no on-chain reassignment, reset, or admin
+    ///      override. Corrections are handled off-chain.
     function registerReferral(address referrer) external;
 
     /// @notice Registers a single user→referrer link on behalf of `user`. Callable by RELAYER_ROLE.
