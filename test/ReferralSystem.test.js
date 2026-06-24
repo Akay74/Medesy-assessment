@@ -183,6 +183,46 @@ describe("ReferralSystem", function () {
     });
   });
 
+  describe("reward pool solvency", function () {
+    it("tracks total allocated and reverts allocations beyond the funded pool", async function () {
+      expect(await referralSystem.getTotalAllocated()).to.equal(0);
+      await referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("100"));
+      expect(await referralSystem.getTotalAllocated()).to.equal(ethers.parseEther("100"));
+
+      // Pool holds 10000; allocating beyond the remaining headroom reverts.
+      await expect(referralSystem.connect(rewarder).allocateReward(referrer2.address, ethers.parseEther("10000")))
+        .to.be.revertedWithCustomError(referralSystem, "InsufficientRewardPool");
+    });
+
+    it("counts the whole batch against the pool", async function () {
+      // Each amount fits alone, but together they exceed the 10000 pool.
+      await expect(referralSystem.connect(rewarder).batchAllocateRewards(
+        [referrer1.address, referrer2.address],
+        [ethers.parseEther("8000"), ethers.parseEther("3000")]
+      )).to.be.revertedWithCustomError(referralSystem, "InsufficientRewardPool");
+      expect(await referralSystem.getTotalAllocated()).to.equal(0);
+    });
+
+    it("decrements total allocated on claim", async function () {
+      await referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("100"));
+      await referralSystem.connect(referrer1).claimRewards();
+      expect(await referralSystem.getTotalAllocated()).to.equal(0);
+    });
+
+    it("a fresh deposit creates headroom for further allocation", async function () {
+      await referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("10000"));
+      await expect(referralSystem.connect(rewarder).allocateReward(referrer2.address, 1))
+        .to.be.revertedWithCustomError(referralSystem, "InsufficientRewardPool");
+
+      await rewardToken.mint(user1.address, ethers.parseEther("5000"));
+      await rewardToken.connect(user1).approve(await referralSystem.getAddress(), ethers.parseEther("5000"));
+      await referralSystem.connect(user1).depositRewardPool(ethers.parseEther("5000"));
+
+      await expect(referralSystem.connect(rewarder).allocateReward(referrer2.address, ethers.parseEther("5000")))
+        .to.not.be.reverted;
+    });
+  });
+
   describe("claimRewards", function () {
     beforeEach(async function () {
       await referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("100"));
@@ -224,12 +264,20 @@ describe("ReferralSystem", function () {
   });
 
   describe("Pausable", function () {
-    it("blocks registration and claiming while paused", async function () {
+    it("blocks registration and allocation while paused but keeps claiming open", async function () {
+      await referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("50"));
       await referralSystem.connect(admin).pause();
+
       await expect(referralSystem.connect(user1).registerReferral(referrer1.address))
         .to.be.revertedWithCustomError(referralSystem, "EnforcedPause");
-      await expect(referralSystem.connect(referrer1).claimRewards())
+      await expect(referralSystem.connect(rewarder).allocateReward(referrer1.address, ethers.parseEther("1")))
         .to.be.revertedWithCustomError(referralSystem, "EnforcedPause");
+
+      // Already-earned rewards remain claimable while paused.
+      await expect(referralSystem.connect(referrer1).claimRewards())
+        .to.emit(referralSystem, "RewardsClaimed")
+        .withArgs(referrer1.address, ethers.parseEther("50"));
+
       await referralSystem.connect(admin).unpause();
       await expect(referralSystem.connect(user1).registerReferral(referrer1.address)).to.not.be.reverted;
     });

@@ -44,4 +44,7 @@ interface GenericErrors {
 
     /// @notice Thrown when a referrer has no rewards to claim.
     error NoRewardsToClaim();
+
+    /// @notice Thrown when an allocation would exceed the funded reward pool balance.
+    error InsufficientRewardPool();
 }

@@ -46,6 +46,11 @@ contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyG
     /// @dev Pending unclaimed rewards per referrer.
     mapping(address => uint256) private _rewards;
 
+    /// @dev Sum of all unclaimed reward balances (outstanding liability). Kept in sync so
+    ///      allocations can be checked against the funded pool, guaranteeing every claim is
+    ///      backed by tokens held by the contract.
+    uint256 private _totalAllocated;
+
     /// @dev Number of users registered under each referrer.
     mapping(address => uint256) private _referralCounts;
 
@@ -133,12 +138,16 @@ contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyG
     }
 
     /// @inheritdoc IReferralSystem
-    function claimRewards() external nonReentrant whenNotPaused {
+    /// @dev Intentionally not `whenNotPaused`: pausing halts accrual/registration but must never
+    ///      trap rewards a referrer has already earned.
+    function claimRewards() external nonReentrant {
         address referrer = msg.sender;
         uint256 amount = _rewards[referrer];
         if (amount == 0) revert NoRewardsToClaim();
 
-        _rewards[referrer] = 0; // CEI: effect before interaction
+        // CEI: effects before interaction.
+        _rewards[referrer] = 0;
+        _totalAllocated -= amount;
         _rewardToken.safeTransfer(referrer, amount);
         emit RewardsClaimed(referrer, amount);
     }
@@ -203,6 +212,11 @@ contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyG
     }
 
     /// @inheritdoc IReferralSystem
+    function getTotalAllocated() external view returns (uint256) {
+        return _totalAllocated;
+    }
+
+    /// @inheritdoc IReferralSystem
     function getMaxBatchSize() external view returns (uint256) {
         return _maxBatchSize;
     }
@@ -228,6 +242,13 @@ contract ReferralSystem is IReferralSystem, AccessControl, Pausable, ReentrancyG
 
     function _allocateReward(address referrer, uint256 amount) internal {
         if (referrer == address(0)) revert InvalidAddress();
+
+        // Solvency: total outstanding liability must stay within the funded pool so every
+        // accrued reward is claimable.
+        uint256 newTotalAllocated = _totalAllocated + amount;
+        if (newTotalAllocated > _rewardToken.balanceOf(address(this))) revert InsufficientRewardPool();
+        _totalAllocated = newTotalAllocated;
+
         uint256 newTotal = _rewards[referrer] + amount;
         _rewards[referrer] = newTotal;
         emit RewardsAllocated(referrer, amount, newTotal);

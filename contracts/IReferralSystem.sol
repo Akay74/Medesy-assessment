@@ -53,7 +53,8 @@ interface IReferralSystem is GenericErrors {
     /// @notice Credits multiple referrers' balances. Callable by REWARD_ROLE. Skips zero amounts.
     function batchAllocateRewards(address[] calldata referrers, uint256[] calldata amounts) external;
 
-    /// @notice Withdraws the caller's entire reward balance.
+    /// @notice Withdraws the caller's entire reward balance. Available even while paused, so
+    ///         already-earned rewards are never trapped.
     function claimRewards() external;
 
     /// @notice Transfers `amount` reward tokens from the caller into the reward pool.
@@ -61,7 +62,7 @@ interface IReferralSystem is GenericErrors {
 
     // Administration
 
-    /// @notice Halts registration, allocation, and claiming. Callable by PAUSER_ROLE.
+    /// @notice Halts registration and allocation (claiming stays open). Callable by PAUSER_ROLE.
     function pause() external;
 
     /// @notice Resumes operations. Callable by PAUSER_ROLE.
@@ -89,6 +90,10 @@ interface IReferralSystem is GenericErrors {
 
     /// @notice Total reward tokens held by the contract.
     function getRewardPoolBalance() external view returns (uint256);
+
+    /// @notice Total outstanding (allocated but unclaimed) reward liability.
+    /// @dev Allocations are capped so this never exceeds `getRewardPoolBalance()`.
+    function getTotalAllocated() external view returns (uint256);
 
     /// @notice Current maximum batch size.
     function getMaxBatchSize() external view returns (uint256);
