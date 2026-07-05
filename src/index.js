@@ -4,9 +4,11 @@ const WalletService = require('./services/WalletService');
 const RelayerService = require('./services/RelayerService');
 const ActivityService = require('./services/ActivityService');
 const ConsentService = require('./services/ConsentService');
+const PointsService = require('./services/PointsService');
 const { hashActivity, hashIdentity, hashAuditEvent, generateNonce } = require('./lib/hash');
 const { scopeMask, purposeCode } = require('./lib/consent');
-const { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI } = require('./abi');
+const { earnReasonCode, redeemReasonCode } = require('./lib/points');
+const { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI, CARE_POINTS_ABI } = require('./abi');
 const config = require('./config');
 
 // Initialize services
@@ -25,6 +27,11 @@ const activityService = new ActivityService(
 // Consent endpoints activate only when a ConsentSystem deployment is configured.
 const consentService = ethers.isAddress(config.CONSENT_CONTRACT_ADDRESS)
     ? new ConsentService(config.CONSENT_CONTRACT_ADDRESS, CONSENT_SYSTEM_ABI, config.RPC_URL, config.RELAYER_PRIVATE_KEY)
+    : null;
+// Points endpoints activate only when a CarePointsLedger deployment is configured.
+// The harness key needs both REWARD_ROLE and RELAYER_ROLE on the testnet deployment.
+const pointsService = ethers.isAddress(config.CARE_POINTS_CONTRACT_ADDRESS)
+    ? new PointsService(config.CARE_POINTS_CONTRACT_ADDRESS, CARE_POINTS_ABI, config.RPC_URL, config.RELAYER_PRIVATE_KEY)
     : null;
 
 // Express
@@ -331,6 +338,96 @@ app.get('/consent/status', async (req, res) => {
     } catch (error) {
         const status = /Unknown (scope|purpose)/.test(error.message) ? 400 : 500;
         res.status(status).json({ error: error.message });
+    }
+});
+
+// Care Points endpoints (smoke-test surface for CarePointsLedger; production
+// integration lives in the main backend — see docs/backend-integration-spec.md)
+
+function requirePointsService(res) {
+    if (!pointsService) {
+        res.status(503).json({ error: 'CarePointsLedger not configured. Set CARE_POINTS_CONTRACT_ADDRESS.' });
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Credit points (reward-engine path).
+ * POST /points/earn
+ * Body: { userId, amount, reason: earn-reason name }
+ */
+app.post('/points/earn', async (req, res) => {
+    try {
+        if (!requirePointsService(res)) return;
+        const { userId, amount, reason } = req.body;
+
+        if (!userId || !amount || !reason) {
+            return res.status(400).json({ error: 'userId, amount and reason required' });
+        }
+        if (!Number.isInteger(amount) || amount <= 0) {
+            return res.status(400).json({ error: 'amount must be a positive integer' });
+        }
+
+        const wallet = walletService.getWallet(userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found. Create user first.' });
+        }
+
+        const result = await pointsService.earnPoints(wallet.address, amount, earnReasonCode(reason));
+        res.json(result);
+    } catch (error) {
+        const status = /Unknown earn reason/.test(error.message) ? 400 : 500;
+        res.status(status).json({ error: error.message });
+    }
+});
+
+/**
+ * Redeem points (user-initiated, relayed).
+ * POST /points/redeem
+ * Body: { userId, amount, reason: redeem-reason name }
+ */
+app.post('/points/redeem', async (req, res) => {
+    try {
+        if (!requirePointsService(res)) return;
+        const { userId, amount, reason } = req.body;
+
+        if (!userId || !amount || !reason) {
+            return res.status(400).json({ error: 'userId, amount and reason required' });
+        }
+        if (!Number.isInteger(amount) || amount <= 0) {
+            return res.status(400).json({ error: 'amount must be a positive integer' });
+        }
+
+        const wallet = walletService.getWallet(userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+
+        const result = await pointsService.redeemPoints(wallet.address, amount, redeemReasonCode(reason));
+        res.json(result);
+    } catch (error) {
+        const status = /Unknown redeem reason/.test(error.message) ? 400 : 500;
+        res.status(status).json({ error: error.message });
+    }
+});
+
+/**
+ * The docs' reward ledger view: earned, redeemed, current balance.
+ * GET /users/:userId/points
+ */
+app.get('/users/:userId/points', async (req, res) => {
+    try {
+        if (!requirePointsService(res)) return;
+        const wallet = walletService.getWallet(req.params.userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+
+        const ledger = await pointsService.getLedger(wallet.address);
+        res.json({ success: true, userId: req.params.userId, ...ledger });
+    } catch (error) {
+        res.status(500).json({ error: error.message });
     }
 });
 

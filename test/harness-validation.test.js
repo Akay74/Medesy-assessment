@@ -1,6 +1,7 @@
 const { expect } = require("chai");
 const { generateNonce, hashAuditEvent } = require("../src/lib/hash");
 const { SCOPES, scopeMask, purposeCode } = require("../src/lib/consent");
+const { EARN_REASONS, REDEEM_REASONS, earnReasonCode, redeemReasonCode } = require("../src/lib/points");
 
 /**
  * Dev-harness boundary validation. These tests never touch a network: the
@@ -79,6 +80,17 @@ describe("Dev harness API validation", function () {
         expect(res.status).to.equal(404); // past the allowlist, stopped at wallet lookup
     });
 
+    it("points endpoints return 503 when no CarePointsLedger is configured", async function () {
+        const res = await fetch(`${baseUrl}/points/earn`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userId: "u1", amount: 100, reason: "MEDICATION_ADHERENCE" }),
+        });
+        expect(res.status).to.equal(503);
+        const body = await res.json();
+        expect(body.error).to.include("CARE_POINTS_CONTRACT_ADDRESS");
+    });
+
     it("consent endpoints return 503 when no ConsentSystem is configured", async function () {
         const res = await fetch(`${baseUrl}/consent`, {
             method: "POST",
@@ -105,6 +117,29 @@ describe("Consent scope/purpose registry", function () {
 
     it("purpose codes are 32-byte keccak identifiers", function () {
         expect(purposeCode("CONSULTATION")).to.match(/^0x[0-9a-f]{64}$/);
+    });
+});
+
+describe("Care Points reason registry", function () {
+    it("resolves earn and redeem reasons to bytes32 keccak codes", function () {
+        expect(earnReasonCode("MEDICATION_ADHERENCE")).to.match(/^0x[0-9a-f]{64}$/);
+        expect(redeemReasonCode("CONSULTATION_DISCOUNT")).to.match(/^0x[0-9a-f]{64}$/);
+    });
+
+    it("covers both audiences: user care points and provider growth incentives", function () {
+        expect(EARN_REASONS).to.include.keys("MEDICATION_ADHERENCE", "CARE_PLAN_COMPLETED");
+        expect(EARN_REASONS).to.include.keys("PROVIDER_REFERRAL", "COMMUNITY_ONBOARDING");
+        expect(REDEEM_REASONS).to.include.keys("CONSULTATION_DISCOUNT", "SERVICE_PAYMENT");
+    });
+
+    it("throws on unknown reasons, listing the allowed values", function () {
+        expect(() => earnReasonCode("NOT_A_REASON")).to.throw(/Unknown earn reason 'NOT_A_REASON'.*MEDICATION_ADHERENCE/);
+        expect(() => redeemReasonCode("NOT_A_REASON")).to.throw(/Unknown redeem reason 'NOT_A_REASON'.*CONSULTATION_DISCOUNT/);
+    });
+
+    it("keeps earn and redeem namespaces separate", function () {
+        expect(() => earnReasonCode("CONSULTATION_DISCOUNT")).to.throw(/Unknown earn reason/);
+        expect(() => redeemReasonCode("MEDICATION_ADHERENCE")).to.throw(/Unknown redeem reason/);
     });
 });
 

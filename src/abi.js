@@ -57,4 +57,26 @@ const CONSENT_SYSTEM_ABI = [
     "event ConsentWithdrawn(uint256 indexed consentId, address indexed user, address indexed recipient, bytes32 purpose)"
 ];
 
-module.exports = { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI };
+/**
+ * Must match contracts/CarePointsLedger.sol. Pure points ledger (no token):
+ * REWARD_ROLE credits, redemption spends points on services. Append-only —
+ * no clawback exists; history from PointsEarned/PointsRedeemed events.
+ */
+const CARE_POINTS_ABI = [
+    // earning (REWARD_ROLE)
+    "function earnPoints(address account, uint256 amount, bytes32 reason) external",
+    "function batchEarnPoints(address[] accounts, uint256[] amounts, bytes32[] reasons) external",
+    // redemption (RELAYER_ROLE on-behalf / VERIFIED_ROLE self)
+    "function redeemPointsFor(address account, uint256 amount, bytes32 reason) external",
+    "function redeemPoints(uint256 amount, bytes32 reason) external",
+    // views
+    "function getPointsBalance(address account) external view returns (uint256)",
+    "function getTotalEarned(address account) external view returns (uint256)",
+    "function getTotalRedeemed(address account) external view returns (uint256)",
+    "function getMaxBatchSize() external view returns (uint256)",
+    // events
+    "event PointsEarned(address indexed account, uint256 amount, bytes32 indexed reason, uint256 newBalance)",
+    "event PointsRedeemed(address indexed account, uint256 amount, bytes32 indexed reason, uint256 newBalance)"
+];
+
+module.exports = { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI, CARE_POINTS_ABI };
