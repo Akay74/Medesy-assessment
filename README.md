@@ -22,6 +22,7 @@
    - 4.3 [Activity Tracker — `MedesyActivityTracker.sol`](#43-activity-tracker--medesyactivitytrackersol)
    - 4.4 [Referral System — `ReferralSystem.sol`](#44-referral-system--referralsystemsol)
    - 4.5 [Consent System — `ConsentSystem.sol`](#45-consent-system--consentsystemsol)
+   - 4.6 [Care Points Ledger — `CarePointsLedger.sol`](#46-care-points-ledger--carepointsledgersol)
 5. [Access Control & Roles](#5-access-control--roles)
 6. [Event Log](#6-event-log)
 7. [Security Design](#7-security-design)
@@ -216,8 +217,13 @@ errors.sol (GenericErrors interface)     structs.sol (SharedStructs library)
     │               ├── ReentrancyGuard (OZ) │
     │               └── SafeERC20 (OZ)       │
     │                                        │
-    └── IConsentSystem.sol  ◄────────────────┘ (ConsentRecord)
-            └── ConsentSystem.sol
+    ├── IConsentSystem.sol  ◄────────────────┘ (ConsentRecord)
+    │       └── ConsentSystem.sol
+    │               ├── AccessControl (OZ)
+    │               └── Pausable (OZ)
+    │
+    └── ICarePointsLedger.sol
+            └── CarePointsLedger.sol
                     ├── AccessControl (OZ)
                     └── Pausable (OZ)
 ```
@@ -277,6 +283,12 @@ Both contracts are **standard immutable deployments** — no proxy pattern, no u
 | `ConsentNotFound()` | Consent id does not exist |
 | `ConsentNotActive()` | Acting on a withdrawn or expired consent |
 | `NotConsentOwner()` | Withdrawal attempted by someone other than the granting user |
+
+**Care Points Ledger errors:**
+
+| Error | Trigger |
+|---|---|
+| `InsufficientPoints()` | Redemption exceeds the account's points balance |
 
 Custom errors (Solidity 0.8.4+) are used throughout instead of `require` strings — cheaper to deploy and revert with, and they encode richer type information for off-chain tooling.
 
@@ -557,19 +569,92 @@ Validation on all paths: non-zero recipient (`InvalidAddress`), no self-consent 
 
 ---
 
+### 4.6 Care Points Ledger — `CarePointsLedger.sol`
+
+**Implements:** `ICarePointsLedger`
+**Inherits:** `AccessControl`, `Pausable`
+**Deployment:** Standard constructor, no proxy
+
+The docs' "Reward Ledger" made concrete: transparent, auditable, non-manipulable points for **both audiences** — users earn Care Points (medication adherence, follow-up completion, screenings, daily participation, care-plan completion) and providers earn growth incentives (referrals, onboarding, recruitment, coordination) — distinguished by the `reason` code on every entry. Referral **token commissions** remain in `ReferralSystem`; this ledger is a separate deployment with its own pause domain.
+
+**Design decisions (recorded in the interface NatSpec):**
+
+- **Pure points ledger — no token.** Points are earned and redeemed (spent on services, platform-internal); they are never withdrawable tokens. No token-economy commitment is forced now.
+- **Append-only, no clawback.** The only debit path is a user-authorized redemption; no admin function can reduce a balance. The "No clawback" unit test asserts the mutable interface is exactly the known function set. Fraud is remediated off-chain (stop future earning).
+- **Redemption is `whenNotPaused` — a deliberate deviation from `claimRewards`' pause exemption.** Referral claims stay open while paused because they withdraw solvency-backed tokens the user is owed. Here, with no clawback, pause is the *only* containment if the `REWARD_ROLE` key is compromised and mints points: it must freeze both earning **and** spending until roles are re-keyed.
+- **Per-account invariant:** `balance == totalEarned − totalRedeemed`, fuzz-verified.
+- Reason codes are opaque `bytes32`; the canonical registry lives off-chain (`src/lib/points.js`) — extend by appending, never repurpose.
+
+#### Constants
+
+| Name | Value | Purpose |
+|---|---|---|
+| `MAX_BATCH_SIZE_LIMIT` | `30` | Hard cap on batch size |
+| `ADMIN_ROLE` | `DEFAULT_ADMIN_ROLE` | Roles, batch size |
+| `REWARD_ROLE` | `keccak256("REWARD_ROLE")` | Backend reward engine (earning) |
+| `RELAYER_ROLE` | `keccak256("RELAYER_ROLE")` | On-behalf redemption (user-initiated, relayed) |
+| `VERIFIED_ROLE` | `keccak256("VERIFIED_ROLE")` | Self-service redemption allowlist |
+| `PAUSER_ROLE` | `keccak256("PAUSER_ROLE")` | Emergency halt (earning **and** redemption) |
+
+#### State Variables
+
+| Variable | Type | Description |
+|---|---|---|
+| `_balances` | `mapping(address => uint256)` | Current spendable balance |
+| `_totalEarned` | `mapping(address => uint256)` | Lifetime points earned |
+| `_totalRedeemed` | `mapping(address => uint256)` | Lifetime points redeemed |
+| `_maxBatchSize` | `uint256` | Current max batch size (admin-adjustable, ≤ 30) |
+
+#### Constructor
+
+```solidity
+constructor(address initialAdmin, address initialRewarder, address initialRelayer)
+```
+
+`initialAdmin` also receives `PAUSER_ROLE`. All three non-zero or deployment reverts `InvalidAddress()`. `VERIFIED_ROLE` is not granted at construction.
+
+#### Function Reference
+
+**Earning (`REWARD_ROLE` + `whenNotPaused`):**
+
+| Function | Description |
+|---|---|
+| `earnPoints(account, amount, reason)` | Credits points; emits `PointsEarned` with the running balance. |
+| `batchEarnPoints(accounts[], amounts[], reasons[])` | Per-item reasons; fail-fast, all-or-nothing, triple array parity. |
+
+**Redemption (`whenNotPaused` — see design note):**
+
+| Function | Access | Description |
+|---|---|---|
+| `redeemPoints(amount, reason)` | `VERIFIED_ROLE` | Spends the caller's own points. |
+| `redeemPointsFor(account, amount, reason)` | `RELAYER_ROLE` | User-initiated redemption, backend-relayed. Reverts `InsufficientPoints` on overdraw — balances never go negative. |
+
+**Administration:** `pause()` / `unpause()` (`PAUSER_ROLE`), `setMaxBatchSize` (`ADMIN_ROLE`).
+
+**View Functions (public):**
+
+| Function | Returns |
+|---|---|
+| `getPointsBalance(account)` | Current spendable balance |
+| `getTotalEarned(account)` | Lifetime earned (the docs' "Points Earned") |
+| `getTotalRedeemed(account)` | Lifetime redeemed (the docs' "Points Redeemed") |
+| `getMaxBatchSize()` | Current batch cap |
+
+---
+
 ## 5. Access Control & Roles
 
 Both contracts use OpenZeppelin's `AccessControl` (role-based) rather than `Ownable`, providing multiple simultaneous role holders, role revocation without transferring full ownership, and separation of operational and administrative privileges.
 
 ### Role Matrix
 
-| Role | `bytes32` Identifier | `MedesyActivityTracker` | `ReferralSystem` | `ConsentSystem` |
-|---|---|---|---|---|
-| `DEFAULT_ADMIN_ROLE` (`ADMIN_ROLE`) | `bytes32(0)` | `setMaxBatchSize`, role grants | `batchRegisterReferral`, `setMaxBatchSize`, role grants | Role grants |
-| `RELAYER_ROLE` | `keccak256("RELAYER_ROLE")` | On-behalf anchoring (`*For` functions) | On-behalf registration (`registerReferralFor`) | On-behalf grant/withdraw (`*For` functions) |
-| `VERIFIED_ROLE` | `keccak256("VERIFIED_ROLE")` | Self-service anchoring | Self-service registration | Self-service granting |
-| `PAUSER_ROLE` | `keccak256("PAUSER_ROLE")` | `pause` / `unpause` | `pause` / `unpause` (granted to admin at construction) | `pause` / `unpause` (granting only) |
-| `REWARD_ROLE` | `keccak256("REWARD_ROLE")` | — | `allocateReward`, `batchAllocateRewards` | — |
+| Role | `bytes32` Identifier | `MedesyActivityTracker` | `ReferralSystem` | `ConsentSystem` | `CarePointsLedger` |
+|---|---|---|---|---|---|
+| `DEFAULT_ADMIN_ROLE` (`ADMIN_ROLE`) | `bytes32(0)` | `setMaxBatchSize`, role grants | `batchRegisterReferral`, `setMaxBatchSize`, role grants | Role grants | `setMaxBatchSize`, role grants |
+| `RELAYER_ROLE` | `keccak256("RELAYER_ROLE")` | On-behalf anchoring (`*For` functions, incl. audit) | On-behalf registration (`registerReferralFor`) | On-behalf grant/withdraw (`*For` functions) | On-behalf redemption (`redeemPointsFor`) |
+| `VERIFIED_ROLE` | `keccak256("VERIFIED_ROLE")` | Self-service anchoring | Self-service registration | Self-service granting | Self-service redemption |
+| `PAUSER_ROLE` | `keccak256("PAUSER_ROLE")` | `pause` / `unpause` | `pause` / `unpause` (granted to admin at construction) | `pause` / `unpause` (granting only) | `pause` / `unpause` (granted to admin at construction) |
+| `REWARD_ROLE` | `keccak256("REWARD_ROLE")` | — | `allocateReward`, `batchAllocateRewards` | — | `earnPoints`, `batchEarnPoints` |
 
 ### Privilege Separation Rationale
 
@@ -622,6 +707,16 @@ Both contracts use OpenZeppelin's `AccessControl` (role-based) rather than `Owna
 | `ConsentWithdrawn` | `consentId`, `user`, `recipient` | `purpose` | `withdrawConsent`, `withdrawConsentFor` | Consent withdrawn by/for its owner |
 
 > The indexed `consentId` joins each `ConsentWithdrawn` to its `ConsentGranted`; filtering by `user` powers the user's trust dashboard, and by `recipient` a provider's access-audit view. Together the two events are the complete consent audit trail.
+
+### CarePointsLedger Events
+
+| Event | Indexed | Non-Indexed | Emitted By | Trigger |
+|---|---|---|---|---|
+| `PointsEarned` | `account`, `reason` | `amount`, `newBalance` | `earnPoints`, `batchEarnPoints` (per item) | Points credited |
+| `PointsRedeemed` | `account`, `reason` | `amount`, `newBalance` | `redeemPoints`, `redeemPointsFor` | Points spent on a service |
+| `MaxBatchSizeUpdated` | — | `oldSize`, `newSize` | `setMaxBatchSize` | Batch cap changed |
+
+> The indexed `reason` lets indexers segment the ledger by incentive stream (adherence vs. provider referrals vs. redemptions) without extra state reads; `newBalance` gives running-balance reconstruction from events alone — the docs' "Transaction History" requirement.
 
 ---
 
@@ -698,7 +793,7 @@ No proxy pattern. There is no implementation address that could be swapped to al
 
 ### 7.10 Property-Based Fuzzing
 
-Beyond the Hardhat unit suite, `test/MedesyActivityTracker.t.sol` and `test/ConsentSystem.t.sol` are **Echidna** property-test contracts (config in `echidna.yaml`) asserting core invariants under random call sequences — for consent: an inactive (withdrawn/expired) consent is never reported active, at most one consent per (user, recipient, purpose) is active at a time, records are append-only, and zero scopes never pass the gate.
+Beyond the Hardhat unit suite, `test/MedesyActivityTracker.t.sol`, `test/ConsentSystem.t.sol`, and `test/CarePointsLedger.t.sol` are **Echidna** property-test contracts (config in `echidna.yaml`) asserting core invariants under random call sequences — for consent: an inactive (withdrawn/expired) consent is never reported active, at most one consent per (user, recipient, purpose) is active at a time, records are append-only, and zero scopes never pass the gate; for the points ledger: `balance == totalEarned − totalRedeemed` always holds, overdraws always revert without side effects, and earning never touches the redeemed counter.
 
 ---
 
@@ -835,6 +930,34 @@ withdrawConsent(consentId)          (owner; works even while paused)
                                   new consentId — the full trail stays in events)
 ```
 
+### Care Points Earn & Redeem Flow
+
+```
+User completes a care behaviour (e.g. 30-day medication adherence)
+  │
+  ├─ Backend reward engine validates completion off-chain (rules stay off-chain)
+  │
+  └─ Reward key calls earnPoints(userWallet, 500, MEDICATION_ADHERENCE)
+        │
+        ├─ [REWARD_ROLE + whenNotPaused]
+        ├─ validation: account ≠ 0, amount ≠ 0, reason ≠ 0
+        ├─ _balances[user] += 500;  _totalEarned[user] += 500
+        └─ emit PointsEarned(user, 500, reason, newBalance)
+
+[User spends points on a service]
+
+Relayer calls redeemPointsFor(userWallet, 200, CONSULTATION_DISCOUNT)
+  │
+  ├─ [RELAYER_ROLE + whenNotPaused]   ← paused = frozen (fraud containment;
+  │                                      no clawback exists — see §4.6)
+  ├─ if amount > balance → revert InsufficientPoints()
+  ├─ _balances[user] -= 200;  _totalRedeemed[user] += 200
+  └─ emit PointsRedeemed(user, 200, reason, newBalance)
+
+Ledger views: getPointsBalance / getTotalEarned / getTotalRedeemed
+Invariant:    balance == totalEarned − totalRedeemed   (fuzz-verified)
+```
+
 ---
 
 ## 9. Deployment Reference
@@ -871,14 +994,24 @@ constructor(
 )
 ```
 
+**`CarePointsLedger`**
+```solidity
+constructor(
+    address initialAdmin,     // Multi-sig wallet — DEFAULT_ADMIN_ROLE + PAUSER_ROLE
+    address initialRewarder,  // Backend reward engine key — REWARD_ROLE
+    address initialRelayer    // Backend redemption key — RELAYER_ROLE
+)
+```
+
 ### Deploy Commands
 
 ```bash
-npm run deploy            # all three contracts → Base Mainnet
-npm run deploy:testnet    # all three contracts → Base Sepolia
-npm run deploy:activity   # tracker only  → Base Mainnet   (:testnet variant exists)
-npm run deploy:referral   # referral only → Base Mainnet   (:testnet variant exists)
-npm run deploy:consent    # consent only  → Base Mainnet   (:testnet variant exists)
+npm run deploy            # all four contracts → Base Mainnet
+npm run deploy:testnet    # all four contracts → Base Sepolia
+npm run deploy:activity   # tracker only     → Base Mainnet   (:testnet variant exists)
+npm run deploy:referral   # referral only    → Base Mainnet   (:testnet variant exists)
+npm run deploy:consent    # consent only     → Base Mainnet   (:testnet variant exists)
+npm run deploy:carepoints # care points only → Base Mainnet   (:testnet variant exists)
 ```
 
 Deploy scripts read all constructor addresses from environment variables (`DEPLOY_ADMIN`, `DEPLOY_RELAYER`, `DEPLOY_PAUSER`, `DEPLOY_REWARDER`, `REWARD_TOKEN_ADDRESS` — see `.env.example`) and validate them before any network call. Guard rails enforced by `scripts/lib/deploy-utils.js`:
@@ -893,11 +1026,12 @@ Deploy scripts read all constructor addresses from environment variables (`DEPLO
 1. **Deploy `MedesyActivityTracker`** with the multi-sig as `initialAdmin`.
 2. **Deploy `ReferralSystem`** with the multi-sig as `initialAdmin` and the final ERC-20 token address.
 3. **Deploy `ConsentSystem`** with the multi-sig as `initialAdmin`.
-4. **Verify source code** on Basescan for all contracts (`npx hardhat verify --network base <address> <ctor args>`).
-5. **Grant `VERIFIED_ROLE`** to any vetted self-service addresses (none are granted at construction).
-6. **Fund the reward pool** — approve, then call `depositRewardPool(amount)`; confirm `getRewardPoolBalance()`.
-7. **Transfer `DEFAULT_ADMIN_ROLE`** from the deployer EOA to the multi-sig if they differ.
-8. **Revoke the deployer's roles** so the multi-sig is the sole admin (verify with `hasRole`).
+4. **Deploy `CarePointsLedger`** with the multi-sig as `initialAdmin`.
+5. **Verify source code** on Basescan for all contracts (`npx hardhat verify --network base <address> <ctor args>`).
+6. **Grant `VERIFIED_ROLE`** to any vetted self-service addresses (none are granted at construction).
+7. **Fund the reward pool** — approve, then call `depositRewardPool(amount)`; confirm `getRewardPoolBalance()`.
+8. **Transfer `DEFAULT_ADMIN_ROLE`** from the deployer EOA to the multi-sig if they differ.
+9. **Revoke the deployer's roles** so the multi-sig is the sole admin (verify with `hasRole`).
 
 ### OpenZeppelin Dependencies
 
@@ -918,6 +1052,7 @@ npx hardhat test                          # full unit suite (Mocha/Chai)
 npx hardhat test --grep "claimRewards"    # single test by name
 echidna test/MedesyActivityTracker.t.sol --contract TestMedesyActivityTracker --config echidna.yaml
 echidna test/ConsentSystem.t.sol --contract TestConsentSystem --config echidna.yaml
+echidna test/CarePointsLedger.t.sol --contract TestCarePointsLedger --config echidna.yaml
 docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 ```
 
@@ -948,6 +1083,10 @@ docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 | Consent expiry | Optional `expiresAt` per grant | Withdrawal-only | Time-bound consent is common in healthcare; the immutable contract couldn't gain the field later |
 | Consent duplicate policy | Revert while an active grant exists | Silent replace | Explicit withdraw-then-grant keeps the audit trail unambiguous |
 | Consent withdrawal access | Owner, role-free, pause-exempt | VERIFIED_ROLE-gated | A user must never be trapped in a consent they want to revoke (mirrors claim-while-paused) |
+| Care Points representation | Pure points ledger, no token | ERC-20-backed claims / extend ReferralSystem | Matches the docs' ledger spec exactly; no token-economy commitment forced; independent pause domain from referral commissions |
+| Care Points scope | One ledger, users + providers, reason codes | Separate contracts per audience | Provider growth incentives are also points-denominated in the docs; the indexed `reason` segments streams |
+| Care Points clawback | None — append-only earn/redeem | Admin adjustment path | "Non-manipulable" is the trust claim; fraud is remediated off-chain, mirroring referral rewards |
+| Care Points pause scope | Redemption frozen too (`whenNotPaused`) | Pause-exempt like `claimRewards` | With no clawback, pause is the only containment for a compromised reward key — it must stop spending of fraudulent points, not just minting |
 | Batch cap | Hard 30-item limit, admin can lower | Unbounded or raisable | Predictable worst-case gas; prevents DoS; deterministic for schedulers |
 | Batch failure mode | Fail-fast, all-or-nothing | Skip invalid items | Partial application and silent skips corrupt reconciliation; a revert is unambiguous |
 | Token transfers | `SafeERC20` + balance-delta deposits | Raw `transfer`/`transferFrom` | Guards non-standard and fee-on-transfer tokens; industry standard |
@@ -956,4 +1095,4 @@ docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 
 ---
 
-*Document version: reconciled 2026-07-05 (phase 6 — adds audit anchoring to the tracker). If contract interfaces change, update this document in the same PR — every function, event, and error named here must exist verbatim in `contracts/`.*
+*Document version: reconciled 2026-07-05 (phase 7 — adds `CarePointsLedger`). If contract interfaces change, update this document in the same PR — every function, event, and error named here must exist verbatim in `contracts/`.*

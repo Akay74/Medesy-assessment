@@ -10,6 +10,7 @@ module.exports = {
     // Contract Configuration
     CONTRACT_ADDRESS: process.env.CONTRACT_ADDRESS,
     CONSENT_CONTRACT_ADDRESS: process.env.CONSENT_CONTRACT_ADDRESS,
+    CARE_POINTS_CONTRACT_ADDRESS: process.env.CARE_POINTS_CONTRACT_ADDRESS,
     
     // Relayer Configuration
     RELAYER_PRIVATE_KEY: process.env.RELAYER_PRIVATE_KEY,

@@ -2,7 +2,7 @@
 
 **Audience:** the main backend codebase team (owner: Seyi).
 **From:** blockchain/trust layer (owner: Akay).
-**Status:** v3 — covers `MedesyActivityTracker` (including audit anchoring, §1a), `ReferralSystem`, and `ConsentSystem` (§6).
+**Status:** v4 — covers `MedesyActivityTracker` (including audit anchoring, §1a), `ReferralSystem`, `ConsentSystem` (§6), and `CarePointsLedger` (§7).
 
 This repo (`medesy-activity-tracker-system`) contains the smart contracts, deployment tooling, and a development test harness (`src/`). The harness demonstrates the integration flow but **is not production code** — this document specifies what the production backend must implement, including the places where it must deliberately *not* copy the harness.
 
@@ -19,14 +19,15 @@ This repo (`medesy-activity-tracker-system`) contains the smart contracts, deplo
 | `MedesyActivityTracker` address | _TBD — filled in per network after deployment_ |
 | `ReferralSystem` address | _TBD — filled in per network after deployment_ |
 | `ConsentSystem` address | _TBD — filled in per network after deployment_ |
+| `CarePointsLedger` address | _TBD — filled in per network after deployment_ |
 | ABI | `src/abi.js` in this repo (or compile `contracts/` with Hardhat and use the artifacts) |
 
 ### Roles the backend's keys hold
 
 | Backend key | On-chain role | Can do | Cannot do |
 |---|---|---|---|
-| Relayer key | `RELAYER_ROLE` (all three contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `anchorAuditFor`, `anchorAuditBatchFor`, `registerReferralFor`, `grantConsentFor`, `withdrawConsentFor` | Grant roles, change parameters, pause, allocate rewards |
-| Reward engine key | `REWARD_ROLE` (ReferralSystem) | `allocateReward`, `batchAllocateRewards` (solvency-capped to the funded pool) | Anything else |
+| Relayer key | `RELAYER_ROLE` (all four contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `anchorAuditFor`, `anchorAuditBatchFor`, `registerReferralFor`, `grantConsentFor`, `withdrawConsentFor`, `redeemPointsFor` | Grant roles, change parameters, pause, allocate rewards, earn points |
+| Reward engine key | `REWARD_ROLE` (ReferralSystem + CarePointsLedger) | `allocateReward`, `batchAllocateRewards` (solvency-capped to the funded pool); `earnPoints`, `batchEarnPoints` | Anything else — note it can mint points with **no clawback**, so this key's compromise blast radius grew in v4: pause is the containment (see §7) |
 
 Keep these as **two separate keys**. Neither ever holds `DEFAULT_ADMIN_ROLE` — admin is a Gnosis Safe (see `docs/admin-custody-and-incident-response.md`). If either key is compromised, the Safe revokes just that role; the other key and the admin remain unaffected.
 
@@ -183,12 +184,50 @@ The contract treats `purpose` (bytes32) and `dataScopes` (uint256 bitmask) as op
 
 `ConsentGranted(consentId indexed, user indexed, recipient indexed, purpose, dataScopes, expiresAt)` and `ConsentWithdrawn(consentId indexed, user indexed, recipient indexed, purpose)` are the complete history. Filter by `user` for the user's trust dashboard ("who can see what"), by `recipient` for a provider's access audit, and join grant↔withdraw on `consentId`. Reference implementation: `src/services/ConsentService.js`.
 
-## 7. Checklist Before First Production Write
+## 7. CarePointsLedger Integration — Care Points & Provider Incentives
+
+A pure points ledger: points are earned and redeemed (spent on services), never withdrawn as tokens. Referral **token commissions** stay in `ReferralSystem`.
+
+### Write API
+
+```solidity
+// Reward-engine key (REWARD_ROLE) — calculate off-chain, settle here
+earnPoints(address account, uint256 amount, bytes32 reason)
+batchEarnPoints(address[] accounts, uint256[] amounts, bytes32[] reasons)   // fail-fast, ≤ getMaxBatchSize()
+
+// Relayer key (RELAYER_ROLE) — user-initiated redemption, relayed
+redeemPointsFor(address account, uint256 amount, bytes32 reason)           // reverts InsufficientPoints on overdraw
+```
+
+Semantics the backend must handle:
+- **Append-only, no clawback.** There is no on-chain path to reduce a balance except redemption. A mistaken or fraudulent credit is remediated off-chain (stop future earning; ignore the points in service pricing) — do not design flows assuming an admin deduction exists.
+- **Pause freezes redemption too** (unlike `claimRewards`). If the reward key is compromised, the containment sequence is: pauser pauses the ledger → Safe revokes `REWARD_ROLE` → audit `PointsEarned` events for the compromise window → re-key → unpause. Never treat a paused ledger as an error state to retry through.
+- **Redemption must be user-initiated.** `redeemPointsFor` is a relayed user decision (points buy a service the user chose) — the backend must hold evidence of that authorization (and anchor it via §1a if it's a significant action).
+- Balances never go negative; the invariant `getPointsBalance == getTotalEarned − getTotalRedeemed` always holds per account.
+
+### Reason registry (canonical, shared — mirror `src/lib/points.js` exactly)
+
+| Earn reasons (users) | Earn reasons (providers) | Redeem reasons |
+|---|---|---|
+| `MEDICATION_ADHERENCE` | `PROVIDER_REFERRAL` | `CONSULTATION_DISCOUNT` |
+| `FOLLOW_UP_COMPLETED` | `COMMUNITY_ONBOARDING` | `PHARMACY_DISCOUNT` |
+| `PREVENTIVE_SCREENING` | `PARTNER_RECRUITMENT` | `LAB_DISCOUNT` |
+| `DAILY_CARE_PARTICIPATION` | `CARE_COORDINATION` | `SERVICE_PAYMENT` |
+| `CARE_PLAN_COMPLETED` | | |
+
+All codes are `keccak256(utf8(name))` (`ethers.id(name)`). **Extend by appending; never repurpose a code** — ledger events reference them forever. Additions land in `src/lib/points.js` and this table in the same change.
+
+### Ledger views & dashboards
+
+`getPointsBalance` / `getTotalEarned` / `getTotalRedeemed` are the docs' "Current Balance / Points Earned / Points Redeemed". `PointsEarned`/`PointsRedeemed` events (indexed `account` and `reason`, plus `newBalance`) reconstruct the full transaction history and segment incentive streams without state reads. Reference implementation: `src/services/PointsService.js`.
+
+## 8. Checklist Before First Production Write
 
 - [ ] Relayer + reward keys generated inside the secrets manager, never exported to a laptop/repo.
-- [ ] Roles granted by the Safe: `RELAYER_ROLE` → relayer key (all three contracts), `REWARD_ROLE` → reward key.
+- [ ] Roles granted by the Safe: `RELAYER_ROLE` → relayer key (all four contracts), `REWARD_ROLE` → reward key (ReferralSystem + CarePointsLedger).
 - [ ] Every context hand-off path in the Context Engine gates on `isConsentActive` (§6) — no release without an active covering consent.
 - [ ] Every operational edit path (care plans, referrals, consent withdrawals) anchors an audit hash per §1a, with state chaining implemented and preimages persisted.
+- [ ] Points flows respect §7: no clawback assumptions, user-authorized redemptions only, pause treated as containment (not a retry condition).
 - [ ] Wallet table with salts + `derivationVersion` in the operational DB; HKDF derivation implemented and unit-tested.
 - [ ] Canonical hash serialization implemented and round-trip-tested against anchored testnet fixtures.
 - [ ] Relayer gas monitoring + alerting live.

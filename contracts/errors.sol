@@ -71,4 +71,9 @@ interface GenericErrors {
 
     /// @notice Thrown when the caller does not own the consent being withdrawn.
     error NotConsentOwner();
+
+    // ----------------------- Care Points Ledger errors ---------------------
+
+    /// @notice Thrown when a redemption exceeds the account's points balance.
+    error InsufficientPoints();
 }

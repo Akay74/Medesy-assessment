@@ -6,10 +6,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A hybrid on-chain/off-chain system for the Medesy healthcare protocol. The blockchain layer is a **tamper-resistant audit and settlement layer** — it stores only cryptographic proofs (hashes), attribution facts, and reward balances. All PII, health records, and reward-calculation logic stay off-chain. See `README.md` (smart-contract spec) and `Medesy_Trust_Architecture.md` (product/trust vision) for the full design rationale.
 
-Three independent, immutable (non-upgradeable, no proxy) Solidity contracts:
+Four independent, immutable (non-upgradeable, no proxy) Solidity contracts:
 - **`MedesyActivityTracker`** — anchors globally-unique activity hashes, a one-time identity hash per user, and relayer-only internal audit hashes (separate registry); `Pausable`, `AccessControl` (`RELAYER_ROLE`/`PAUSER_ROLE`/admin).
 - **`ReferralSystem`** — records immutable user→referrer attribution and accrues ERC-20 reward balances that referrers self-claim; `Pausable` + reward-pool accounting.
 - **`ConsentSystem`** — records consent grants (user → recipient provider, opaque purpose code + scope bitmask, optional expiry) and answers the `isConsentActive` gate the backend checks before releasing context; append-only records, withdraw + re-grant supported.
+- **`CarePointsLedger`** — pure points ledger (no token) for user Care Points and provider growth incentives, distinguished by bytes32 reason codes; earn (`REWARD_ROLE`) / redeem (`RELAYER_ROLE` on-behalf, `VERIFIED_ROLE` self); append-only, no clawback.
 
 A Node.js/Express **development test harness** (`src/`) drives the activity tracker via a relayer. It exists to exercise the contracts during development — it is **not** the production backend. Production integration (real relayer, wallet derivation, persistence, secrets management) lives in Medesy's main backend codebase; the contract-facing requirements for it are specified in `docs/backend-integration-spec.md`.
 
@@ -60,7 +61,8 @@ docker compose up                # Prometheus (:9090) + Grafana (:3000) stack
 errors.sol (GenericErrors interface — all custom errors live here)
   ├─ IMedesyActivityTracker.sol ──▶ MedesyActivityTracker.sol
   ├─ IReferralSystem.sol        ──▶ ReferralSystem.sol
-  └─ IConsentSystem.sol         ──▶ ConsentSystem.sol
+  ├─ IConsentSystem.sol         ──▶ ConsentSystem.sol
+  └─ ICarePointsLedger.sol      ──▶ CarePointsLedger.sol
 structs.sol (SharedStructs library — IdentityAnchor + ConsentRecord)
 ```
 - All custom errors are centralized in `contracts/errors.sol` (`GenericErrors`), which both interfaces inherit. Add new errors there, not inline in contracts. The set is pruned to errors actually used.
@@ -93,10 +95,16 @@ structs.sol (SharedStructs library — IdentityAnchor + ConsentRecord)
 - Withdrawal is role-free for the owner and **pause-exempt** (same principle as `claimRewards`: pause freezes what the platform does, never what the user controls). Granting is `VERIFIED_ROLE` (self) / `RELAYER_ROLE` (`*For` on-behalf), `whenNotPaused`.
 - No batch operations by design — consent is one user decision at a time.
 
+### CarePointsLedger
+- Pure points ledger — the docs' "Reward Ledger" (earned/redeemed/balance/history): no token, no withdrawal; redemption spends points on services. Referral **token commissions** stay in `ReferralSystem`; this is a separate deployment with its own pause domain.
+- One ledger for users (adherence, follow-ups, screenings) and providers (referrals, onboarding, coordination) — segmented by indexed bytes32 `reason` codes; canonical registry in `src/lib/points.js` (append-only, never repurpose).
+- **Append-only, no clawback**: the only debit path is user-authorized redemption; no admin balance adjustment exists. Per-account invariant `balance == totalEarned - totalRedeemed` (fuzz-verified). Overdraw reverts `InsufficientPoints`.
+- **Redemption is `whenNotPaused` — deliberate deviation from `claimRewards`' pause exemption**: with no clawback, pause is the only containment for a compromised REWARD_ROLE key, so it must freeze spending of fraudulent points too. Don't "fix" this to match the referral pattern.
+
 ### Test mocks
 - `contracts/token/MockERC20.sol` — mintable ERC-20 for ReferralSystem tests.
 - `contracts/mocks/ReentrantCallerMock.sol` — reentrancy harness for the tracker.
-- `test/MedesyActivityTracker.t.sol`, `test/ConsentSystem.t.sol` — Echidna property-test contracts (not Hardhat/Foundry unit tests).
+- `test/MedesyActivityTracker.t.sol`, `test/ConsentSystem.t.sol`, `test/CarePointsLedger.t.sol` — Echidna property-test contracts (not Hardhat/Foundry unit tests).
 
 ## Conventions
 
