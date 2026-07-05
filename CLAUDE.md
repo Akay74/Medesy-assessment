@@ -6,9 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A hybrid on-chain/off-chain system for the Medesy healthcare protocol. The blockchain layer is a **tamper-resistant audit and settlement layer** — it stores only cryptographic proofs (hashes), attribution facts, and reward balances. All PII, health records, and reward-calculation logic stay off-chain. See `README.md` (smart-contract spec) and `Medesy_Trust_Architecture.md` (product/trust vision) for the full design rationale.
 
-Two independent, immutable (non-upgradeable, no proxy) Solidity contracts:
+Three independent, immutable (non-upgradeable, no proxy) Solidity contracts:
 - **`MedesyActivityTracker`** — anchors globally-unique activity hashes and a one-time identity hash per user; `Pausable`, `AccessControl` (`RELAYER_ROLE`/`PAUSER_ROLE`/admin).
 - **`ReferralSystem`** — records immutable user→referrer attribution and accrues ERC-20 reward balances that referrers self-claim; `Pausable` + reward-pool accounting.
+- **`ConsentSystem`** — records consent grants (user → recipient provider, opaque purpose code + scope bitmask, optional expiry) and answers the `isConsentActive` gate the backend checks before releasing context; append-only records, withdraw + re-grant supported.
 
 A Node.js/Express **development test harness** (`src/`) drives the activity tracker via a relayer. It exists to exercise the contracts during development — it is **not** the production backend. Production integration (real relayer, wallet derivation, persistence, secrets management) lives in Medesy's main backend codebase; the contract-facing requirements for it are specified in `docs/backend-integration-spec.md`.
 
@@ -58,8 +59,9 @@ docker compose up                # Prometheus (:9090) + Grafana (:3000) stack
 ```
 errors.sol (GenericErrors interface — all custom errors live here)
   ├─ IMedesyActivityTracker.sol ──▶ MedesyActivityTracker.sol
-  └─ IReferralSystem.sol        ──▶ ReferralSystem.sol
-structs.sol (SharedStructs library — IdentityAnchor only)
+  ├─ IReferralSystem.sol        ──▶ ReferralSystem.sol
+  └─ IConsentSystem.sol         ──▶ ConsentSystem.sol
+structs.sol (SharedStructs library — IdentityAnchor + ConsentRecord)
 ```
 - All custom errors are centralized in `contracts/errors.sol` (`GenericErrors`), which both interfaces inherit. Add new errors there, not inline in contracts. The set is pruned to errors actually used.
 - Each contract implements an interface (`I*.sol`) following an interface-driven pattern. Events and NatSpec live on the interface. Both contracts override `supportsInterface` (ERC-165 via AccessControl).
@@ -83,10 +85,17 @@ structs.sol (SharedStructs library — IdentityAnchor only)
 - `ActivityService` — read-only queries; `getActivities` reads `ActivityAnchored` event logs.
 - `src/index.js` — Express API: `POST /users`, `POST /activity`, `POST /identity`, `GET /users/:userId/activities`. `src/config.js` holds network/contract config; `POINTS` is off-chain metadata folded into the activity hash.
 
+### ConsentSystem
+- The trust-layer gate: backend checks `isConsentActive(user, recipient, purpose, dataScopes)` before releasing context to a participant. `purpose` (bytes32) and `dataScopes` (bitmask) are opaque on-chain; the canonical registry lives in `src/lib/consent.js` (extend by appending — never renumber a flag).
+- **Unlike identity/referral, consent is re-grantable**: withdraw stamps `withdrawnAt` (append-only, nothing deleted), and a new grant for the same (user, recipient, purpose) succeeds once the old one is withdrawn/expired — but reverts `ConsentAlreadyActive` while it's active (explicit withdraw-then-grant, unambiguous audit trail). At most one active consent per triple.
+- Optional `expiresAt` (0 = until withdrawn); expired consents turn inactive with no transaction and cannot be withdrawn (`ConsentNotActive`), only re-granted over.
+- Withdrawal is role-free for the owner and **pause-exempt** (same principle as `claimRewards`: pause freezes what the platform does, never what the user controls). Granting is `VERIFIED_ROLE` (self) / `RELAYER_ROLE` (`*For` on-behalf), `whenNotPaused`.
+- No batch operations by design — consent is one user decision at a time.
+
 ### Test mocks
 - `contracts/token/MockERC20.sol` — mintable ERC-20 for ReferralSystem tests.
 - `contracts/mocks/ReentrantCallerMock.sol` — reentrancy harness for the tracker.
-- `test/MedesyActivityTracker.t.sol` — Echidna property-test contract (not a Hardhat/Foundry unit test).
+- `test/MedesyActivityTracker.t.sol`, `test/ConsentSystem.t.sol` — Echidna property-test contracts (not Hardhat/Foundry unit tests).
 
 ## Conventions
 

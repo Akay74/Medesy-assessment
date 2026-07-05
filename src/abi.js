@@ -27,4 +27,28 @@ const ACTIVITY_TRACKER_ABI = [
     "event IdentityAnchored(address indexed user, bytes32 indexed identityHash, uint256 timestamp)"
 ];
 
-module.exports = { ACTIVITY_TRACKER_ABI };
+/**
+ * Must match contracts/ConsentSystem.sol. The relayer grants/withdraws on
+ * behalf of users via the `*For` functions; `isConsentActive` is the gate the
+ * backend checks before releasing any context to a participant. History is
+ * read from ConsentGranted/ConsentWithdrawn event logs.
+ */
+const CONSENT_SYSTEM_ABI = [
+    // on-behalf (relayer, attributes to `user`)
+    "function grantConsentFor(address user, address recipient, bytes32 purpose, uint256 dataScopes, uint64 expiresAt) external returns (uint256)",
+    "function withdrawConsentFor(address user, uint256 consentId) external",
+    // self-service (msg.sender)
+    "function grantConsent(address recipient, bytes32 purpose, uint256 dataScopes, uint64 expiresAt) external returns (uint256)",
+    "function withdrawConsent(uint256 consentId) external",
+    // views
+    "function isConsentActive(address user, address recipient, bytes32 purpose, uint256 dataScopes) external view returns (bool)",
+    "function getConsent(uint256 consentId) external view returns (tuple(address user, uint64 grantedAt, address recipient, uint64 expiresAt, uint64 withdrawnAt, bytes32 purpose, uint256 dataScopes))",
+    "function getActiveConsentId(address user, address recipient, bytes32 purpose) external view returns (uint256)",
+    "function getConsentCount() external view returns (uint256)",
+    "function getUserConsentCount(address user) external view returns (uint256)",
+    // events
+    "event ConsentGranted(uint256 indexed consentId, address indexed user, address indexed recipient, bytes32 purpose, uint256 dataScopes, uint64 expiresAt)",
+    "event ConsentWithdrawn(uint256 indexed consentId, address indexed user, address indexed recipient, bytes32 purpose)"
+];
+
+module.exports = { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI };

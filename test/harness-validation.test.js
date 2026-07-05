@@ -1,5 +1,6 @@
 const { expect } = require("chai");
 const { generateNonce } = require("../src/lib/hash");
+const { SCOPES, scopeMask, purposeCode } = require("../src/lib/consent");
 
 /**
  * Dev-harness boundary validation. These tests never touch a network: the
@@ -55,6 +56,34 @@ describe("Dev harness API validation", function () {
         expect(res.status).to.equal(404); // past the allowlist, stopped at wallet lookup
         const body = await res.json();
         expect(body.error).to.include("User not found");
+    });
+
+    it("consent endpoints return 503 when no ConsentSystem is configured", async function () {
+        const res = await fetch(`${baseUrl}/consent`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userId: "u1", recipient: "0x0000000000000000000000000000000000000001", purpose: "CONSULTATION", scopes: ["MEDICAL_HISTORY"] }),
+        });
+        expect(res.status).to.equal(503);
+        const body = await res.json();
+        expect(body.error).to.include("CONSENT_CONTRACT_ADDRESS");
+    });
+});
+
+describe("Consent scope/purpose registry", function () {
+    it("combines scope names into a bitmask", function () {
+        expect(scopeMask(["MEDICAL_HISTORY"])).to.equal(1n);
+        expect(scopeMask(["MEDICAL_HISTORY", "LAB_RESULTS"])).to.equal(3n);
+        expect(scopeMask(Object.keys(SCOPES))).to.equal((1n << BigInt(Object.keys(SCOPES).length)) - 1n);
+    });
+
+    it("throws on unknown scope or purpose names, listing the allowed values", function () {
+        expect(() => scopeMask(["NOT_A_SCOPE"])).to.throw(/Unknown scope 'NOT_A_SCOPE'.*MEDICAL_HISTORY/);
+        expect(() => purposeCode("NOT_A_PURPOSE")).to.throw(/Unknown purpose 'NOT_A_PURPOSE'.*CONSULTATION/);
+    });
+
+    it("purpose codes are 32-byte keccak identifiers", function () {
+        expect(purposeCode("CONSULTATION")).to.match(/^0x[0-9a-f]{64}$/);
     });
 });
 

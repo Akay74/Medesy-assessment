@@ -21,6 +21,7 @@
    - 4.2 [Shared Structs — `structs.sol`](#42-shared-structs--structssol)
    - 4.3 [Activity Tracker — `MedesyActivityTracker.sol`](#43-activity-tracker--medesyactivitytrackersol)
    - 4.4 [Referral System — `ReferralSystem.sol`](#44-referral-system--referralsystemsol)
+   - 4.5 [Consent System — `ConsentSystem.sol`](#45-consent-system--consentsystemsol)
 5. [Access Control & Roles](#5-access-control--roles)
 6. [Event Log](#6-event-log)
 7. [Security Design](#7-security-design)
@@ -202,18 +203,23 @@ Each anchoring/registration action exists in two forms:
 ### File Dependency Graph
 
 ```
-errors.sol (GenericErrors interface)          structs.sol (SharedStructs library)
-    ├── IMedesyActivityTracker.sol  ◄──────────────┘ (IdentityAnchor)
-    │       └── MedesyActivityTracker.sol
-    │               ├── AccessControl (OZ)
-    │               └── Pausable (OZ)
-    │
-    └── IReferralSystem.sol
-            └── ReferralSystem.sol
+errors.sol (GenericErrors interface)     structs.sol (SharedStructs library)
+    ├── IMedesyActivityTracker.sol  ◄────────┤ (IdentityAnchor)
+    │       └── MedesyActivityTracker.sol    │
+    │               ├── AccessControl (OZ)   │
+    │               └── Pausable (OZ)        │
+    │                                        │
+    ├── IReferralSystem.sol                  │
+    │       └── ReferralSystem.sol           │
+    │               ├── AccessControl (OZ)   │
+    │               ├── Pausable (OZ)        │
+    │               ├── ReentrancyGuard (OZ) │
+    │               └── SafeERC20 (OZ)       │
+    │                                        │
+    └── IConsentSystem.sol  ◄────────────────┘ (ConsentRecord)
+            └── ConsentSystem.sol
                     ├── AccessControl (OZ)
-                    ├── Pausable (OZ)
-                    ├── ReentrancyGuard (OZ)
-                    └── SafeERC20 (OZ)
+                    └── Pausable (OZ)
 ```
 
 ### Deployment Architecture
@@ -260,6 +266,16 @@ Both contracts are **standard immutable deployments** — no proxy pattern, no u
 | `NoRewardsToClaim()` | Caller's reward balance is zero |
 | `InsufficientRewardPool()` | Allocation would exceed the funded pool |
 
+**Consent System errors:**
+
+| Error | Trigger |
+|---|---|
+| `SelfConsent()` | `user == recipient` |
+| `ConsentAlreadyActive()` | An active consent exists for the same (user, recipient, purpose) — withdraw first |
+| `ConsentNotFound()` | Consent id does not exist |
+| `ConsentNotActive()` | Acting on a withdrawn or expired consent |
+| `NotConsentOwner()` | Withdrawal attempted by someone other than the granting user |
+
 Custom errors (Solidity 0.8.4+) are used throughout instead of `require` strings — cheaper to deploy and revert with, and they encode richer type information for off-chain tooling.
 
 ---
@@ -274,9 +290,19 @@ struct IdentityAnchor {
     uint256 timestamp;    // Block timestamp when anchored
     bool isSet;           // Whether identity is already set
 }
+
+struct ConsentRecord {
+    address user;        // Who granted the consent (owns the record)
+    uint64 grantedAt;    // Block timestamp of the grant
+    address recipient;   // Provider wallet the consent is granted to
+    uint64 expiresAt;    // Expiry timestamp; 0 = active until withdrawn
+    uint64 withdrawnAt;  // Withdrawal timestamp; 0 = not withdrawn
+    bytes32 purpose;     // Opaque purpose code (defined off-chain)
+    uint256 dataScopes;  // Bitmask of data-scope flags (defined off-chain). Never PII.
+}
 ```
 
-This is the only persisted struct. Activity history is deliberately **not** stored on-chain — it is reconstructed from `ActivityAnchored` event logs (see §4.3).
+Activity history is deliberately **not** stored on-chain — it is reconstructed from `ActivityAnchored` event logs (see §4.3). Consent records are persisted (the `isConsentActive` gate must be answerable on-chain) but append-only: withdrawal stamps `withdrawnAt`, nothing is ever deleted or edited.
 
 ---
 
@@ -442,19 +468,93 @@ Every allocation is **solvency-checked**: if the new `_totalAllocated` would exc
 
 ---
 
+### 4.5 Consent System — `ConsentSystem.sol`
+
+**Implements:** `IConsentSystem`
+**Inherits:** `AccessControl`, `Pausable`
+**Deployment:** Standard constructor, no proxy
+
+The trust-layer gate for the v2 architecture: before the backend's Context Engine releases any patient context to a participant (doctor, pharmacy, laboratory, …), it checks `isConsentActive`. The chain stores **who consented to share what category with which provider, for what purpose, until when** — never the context itself. `purpose` (bytes32 code) and `dataScopes` (bitmask) are opaque to the contract; their canonical registry lives off-chain (`src/lib/consent.js`, shared with the main backend via `docs/backend-integration-spec.md`).
+
+**Design decisions (recorded in the interface NatSpec):**
+
+- **Re-grantable.** Unlike identity anchors and referral attribution (permanent by design), consent is cyclical: withdraw → later grant again. Each grant is a new immutable record; the full trail lives in events. At most one consent per `(user, recipient, purpose)` is active at a time — granting over an active one reverts `ConsentAlreadyActive` (explicit withdraw-then-grant keeps the audit trail unambiguous), while granting over a withdrawn/expired one succeeds.
+- **Recipient is a wallet address** — a specific provider, giving a precise audit trail, consistent with the rest of the suite.
+- **Optional expiry.** `expiresAt` (0 = until withdrawn); an expired consent turns inactive with no transaction. The contract is immutable, so this field could not have been added later.
+- **Withdrawal is pause-exempt and role-free for the owner** (mirroring `claimRewards`): an emergency halt stops new grants but must never trap a user in a consent they want to revoke.
+- **No batch operations.** Consent is granted one user decision at a time; bulk backfills loop the relayer path.
+
+#### Constants
+
+| Name | Value | Purpose |
+|---|---|---|
+| `ADMIN_ROLE` | `DEFAULT_ADMIN_ROLE` | Role grants |
+| `RELAYER_ROLE` | `keccak256("RELAYER_ROLE")` | Backend on-behalf grant/withdraw |
+| `VERIFIED_ROLE` | `keccak256("VERIFIED_ROLE")` | Allowlist for self-service granting |
+| `PAUSER_ROLE` | `keccak256("PAUSER_ROLE")` | Emergency halt (granting only) |
+
+#### State Variables
+
+| Variable | Type | Description |
+|---|---|---|
+| `_consentCount` | `uint256` | Total records ever created; ids are 1-based (0 = none) |
+| `_consents` | `mapping(uint256 => SharedStructs.ConsentRecord)` | Append-only record store |
+| `_latestConsentId` | `mapping(address => mapping(address => mapping(bytes32 => uint256)))` | user → recipient → purpose → most recent grant id |
+| `_userConsentCount` | `mapping(address => uint256)` | Records ever created per user |
+
+#### Constructor
+
+```solidity
+constructor(address initialAdmin, address initialRelayer, address initialPauser)
+```
+
+All three non-zero or the deployment reverts `InvalidAddress()`. `VERIFIED_ROLE` is not granted at construction.
+
+#### Function Reference
+
+**Granting (`whenNotPaused`):**
+
+| Function | Access | Description |
+|---|---|---|
+| `grantConsent(recipient, purpose, dataScopes, expiresAt)` | `VERIFIED_ROLE` | Grants from `msg.sender`; returns the new `consentId`. |
+| `grantConsentFor(user, recipient, purpose, dataScopes, expiresAt)` | `RELAYER_ROLE` | On-behalf grant attributed to `user`. |
+
+Validation on all paths: non-zero recipient (`InvalidAddress`), no self-consent (`SelfConsent`), non-zero purpose and scopes (`InvalidInput`), expiry not in the past (`InvalidInput`), no active duplicate (`ConsentAlreadyActive`).
+
+**Withdrawal (pause-exempt):**
+
+| Function | Access | Description |
+|---|---|---|
+| `withdrawConsent(consentId)` | Owner (no role) | Stamps `withdrawnAt`; record preserved for audit. |
+| `withdrawConsentFor(user, consentId)` | `RELAYER_ROLE` | On-behalf; reverts `NotConsentOwner` unless `user` owns the record. |
+
+**Administration:** `pause()` / `unpause()` (`PAUSER_ROLE`) — halts granting only.
+
+**View Functions (public):**
+
+| Function | Returns |
+|---|---|
+| `isConsentActive(user, recipient, purpose, dataScopes)` | **The gate.** True iff an unwithdrawn, unexpired consent covers *every* requested scope flag (subset semantics); false for zero scopes |
+| `getConsent(consentId)` | Full `ConsentRecord` (zeroed struct if nonexistent) |
+| `getActiveConsentId(user, recipient, purpose)` | Id of the currently active consent, or 0 |
+| `getConsentCount()` | Total records ever created |
+| `getUserConsentCount(user)` | Records ever created by `user` |
+
+---
+
 ## 5. Access Control & Roles
 
 Both contracts use OpenZeppelin's `AccessControl` (role-based) rather than `Ownable`, providing multiple simultaneous role holders, role revocation without transferring full ownership, and separation of operational and administrative privileges.
 
 ### Role Matrix
 
-| Role | `bytes32` Identifier | `MedesyActivityTracker` | `ReferralSystem` |
-|---|---|---|---|
-| `DEFAULT_ADMIN_ROLE` (`ADMIN_ROLE`) | `bytes32(0)` | `setMaxBatchSize`, role grants | `batchRegisterReferral`, `setMaxBatchSize`, role grants |
-| `RELAYER_ROLE` | `keccak256("RELAYER_ROLE")` | On-behalf anchoring (`*For` functions) | On-behalf registration (`registerReferralFor`) |
-| `VERIFIED_ROLE` | `keccak256("VERIFIED_ROLE")` | Self-service anchoring | Self-service registration |
-| `PAUSER_ROLE` | `keccak256("PAUSER_ROLE")` | `pause` / `unpause` | `pause` / `unpause` (granted to admin at construction) |
-| `REWARD_ROLE` | `keccak256("REWARD_ROLE")` | — | `allocateReward`, `batchAllocateRewards` |
+| Role | `bytes32` Identifier | `MedesyActivityTracker` | `ReferralSystem` | `ConsentSystem` |
+|---|---|---|---|---|
+| `DEFAULT_ADMIN_ROLE` (`ADMIN_ROLE`) | `bytes32(0)` | `setMaxBatchSize`, role grants | `batchRegisterReferral`, `setMaxBatchSize`, role grants | Role grants |
+| `RELAYER_ROLE` | `keccak256("RELAYER_ROLE")` | On-behalf anchoring (`*For` functions) | On-behalf registration (`registerReferralFor`) | On-behalf grant/withdraw (`*For` functions) |
+| `VERIFIED_ROLE` | `keccak256("VERIFIED_ROLE")` | Self-service anchoring | Self-service registration | Self-service granting |
+| `PAUSER_ROLE` | `keccak256("PAUSER_ROLE")` | `pause` / `unpause` | `pause` / `unpause` (granted to admin at construction) | `pause` / `unpause` (granting only) |
+| `REWARD_ROLE` | `keccak256("REWARD_ROLE")` | — | `allocateReward`, `batchAllocateRewards` | — |
 
 ### Privilege Separation Rationale
 
@@ -497,6 +597,15 @@ Both contracts use OpenZeppelin's `AccessControl` (role-based) rather than `Owna
 > **Note on `RewardsAllocated.newTotal`:** the running balance is emitted with each allocation, so off-chain indexers can reconstruct any referrer's complete balance history from events alone — no on-chain state queries needed.
 
 > **Note on activity history:** the tracker stores no activity list. `ActivityAnchored` event logs, filtered by the indexed `user`, **are** the history — this is how the backend's `ActivityService.getActivities` works.
+
+### ConsentSystem Events
+
+| Event | Indexed | Non-Indexed | Emitted By | Trigger |
+|---|---|---|---|---|
+| `ConsentGranted` | `consentId`, `user`, `recipient` | `purpose`, `dataScopes`, `expiresAt` | `grantConsent`, `grantConsentFor` | New consent record created |
+| `ConsentWithdrawn` | `consentId`, `user`, `recipient` | `purpose` | `withdrawConsent`, `withdrawConsentFor` | Consent withdrawn by/for its owner |
+
+> The indexed `consentId` joins each `ConsentWithdrawn` to its `ConsentGranted`; filtering by `user` powers the user's trust dashboard, and by `recipient` a provider's access-audit view. Together the two events are the complete consent audit trail.
 
 ---
 
@@ -554,7 +663,7 @@ All batches are **all-or-nothing**: any invalid item (zero hash, duplicate, zero
 
 ### 7.7 Pause Semantics
 
-Pausing (`PAUSER_ROLE`) halts anchoring, registration, and allocation — the write paths. In `ReferralSystem`, `claimRewards` is deliberately **exempt**: an emergency halt must never trap rewards a referrer has already earned.
+Pausing (`PAUSER_ROLE`) halts anchoring, registration, allocation, and consent granting — the write paths. Two functions are deliberately **exempt**: `ReferralSystem.claimRewards` (an emergency halt must never trap rewards a referrer has already earned) and `ConsentSystem.withdrawConsent`/`withdrawConsentFor` (a halt must never trap a user in a consent they want to revoke). The exemptions share one principle: pause can freeze what the platform does, never what the user is owed.
 
 ### 7.8 ERC-165 Interface Introspection
 
@@ -563,7 +672,8 @@ Both contracts override `supportsInterface`, so tooling can verify compatibility
 ```solidity
 supportsInterface(type(IMedesyActivityTracker).interfaceId) // → true (tracker)
 supportsInterface(type(IReferralSystem).interfaceId)        // → true (referral)
-supportsInterface(type(IAccessControl).interfaceId)         // → true (both)
+supportsInterface(type(IConsentSystem).interfaceId)         // → true (consent)
+supportsInterface(type(IAccessControl).interfaceId)         // → true (all)
 ```
 
 ### 7.9 Immutable Deployment
@@ -572,7 +682,7 @@ No proxy pattern. There is no implementation address that could be swapped to al
 
 ### 7.10 Property-Based Fuzzing
 
-Beyond the Hardhat unit suite, `test/MedesyActivityTracker.t.sol` is an **Echidna** property-test contract (config in `echidna.yaml`) asserting the tracker's core invariants under random call sequences.
+Beyond the Hardhat unit suite, `test/MedesyActivityTracker.t.sol` and `test/ConsentSystem.t.sol` are **Echidna** property-test contracts (config in `echidna.yaml`) asserting core invariants under random call sequences — for consent: an inactive (withdrawn/expired) consent is never reported active, at most one consent per (user, recipient, purpose) is active at a time, records are append-only, and zero scopes never pass the gate.
 
 ---
 
@@ -655,6 +765,36 @@ Referrer calls claimRewards()                    (works even while paused)
   └─ emit RewardsClaimed(msg.sender, amount)
 ```
 
+### Consent Grant, Gate & Withdrawal Flow
+
+```
+User approves sharing (WhatsApp / app) — e.g. medical history with Dr. A for a consultation
+  │
+  └─ Relayer calls grantConsentFor(userWallet, drA, PURPOSE_CONSULTATION,
+                                   MEDICAL_HISTORY | LAB_RESULTS, expiresAt)
+        │
+        ├─ [RELAYER_ROLE + whenNotPaused]
+        ├─ validation: recipient ≠ 0, user ≠ recipient, purpose & scopes ≠ 0,
+        │              expiry not in past, no active duplicate for the triple
+        ├─ consentId = ++count; record stored (append-only)
+        └─ emit ConsentGranted(consentId, user, drA, purpose, scopes, expiresAt)
+
+[Every context hand-off — the Context Engine's gate]
+
+isConsentActive(userWallet, drA, PURPOSE_CONSULTATION, MEDICAL_HISTORY)
+  ├─ false if never granted, withdrawn, expired, or scope not covered
+  └─ true  → backend releases ONLY the covered context to the recipient
+
+[User changes their mind]
+
+withdrawConsent(consentId)          (owner; works even while paused)
+  ├─ stamps withdrawnAt — record preserved for audit, never deleted
+  └─ emit ConsentWithdrawn(consentId, user, drA, purpose)
+
+[Later: user returns to Dr. A] → grantConsentFor(...) succeeds again (new record,
+                                  new consentId — the full trail stays in events)
+```
+
 ---
 
 ## 9. Deployment Reference
@@ -682,13 +822,23 @@ constructor(
 
 > The reward token **cannot be changed after deployment**. Choose it deliberately.
 
+**`ConsentSystem`**
+```solidity
+constructor(
+    address initialAdmin,    // Multi-sig wallet — DEFAULT_ADMIN_ROLE
+    address initialRelayer,  // Backend signing key — RELAYER_ROLE
+    address initialPauser    // Ops key — PAUSER_ROLE
+)
+```
+
 ### Deploy Commands
 
 ```bash
-npm run deploy            # both contracts → Base Mainnet
-npm run deploy:testnet    # both contracts → Base Sepolia
+npm run deploy            # all three contracts → Base Mainnet
+npm run deploy:testnet    # all three contracts → Base Sepolia
 npm run deploy:activity   # tracker only  → Base Mainnet   (:testnet variant exists)
 npm run deploy:referral   # referral only → Base Mainnet   (:testnet variant exists)
+npm run deploy:consent    # consent only  → Base Mainnet   (:testnet variant exists)
 ```
 
 Deploy scripts read all constructor addresses from environment variables (`DEPLOY_ADMIN`, `DEPLOY_RELAYER`, `DEPLOY_PAUSER`, `DEPLOY_REWARDER`, `REWARD_TOKEN_ADDRESS` — see `.env.example`) and validate them before any network call. Guard rails enforced by `scripts/lib/deploy-utils.js`:
@@ -702,11 +852,12 @@ Deploy scripts read all constructor addresses from environment variables (`DEPLO
 
 1. **Deploy `MedesyActivityTracker`** with the multi-sig as `initialAdmin`.
 2. **Deploy `ReferralSystem`** with the multi-sig as `initialAdmin` and the final ERC-20 token address.
-3. **Verify source code** on Basescan for both contracts (`npx hardhat verify --network base <address> <ctor args>`).
-4. **Grant `VERIFIED_ROLE`** to any vetted self-service addresses (none are granted at construction).
-5. **Fund the reward pool** — approve, then call `depositRewardPool(amount)`; confirm `getRewardPoolBalance()`.
-6. **Transfer `DEFAULT_ADMIN_ROLE`** from the deployer EOA to the multi-sig if they differ.
-7. **Revoke the deployer's roles** so the multi-sig is the sole admin (verify with `hasRole`).
+3. **Deploy `ConsentSystem`** with the multi-sig as `initialAdmin`.
+4. **Verify source code** on Basescan for all contracts (`npx hardhat verify --network base <address> <ctor args>`).
+5. **Grant `VERIFIED_ROLE`** to any vetted self-service addresses (none are granted at construction).
+6. **Fund the reward pool** — approve, then call `depositRewardPool(amount)`; confirm `getRewardPoolBalance()`.
+7. **Transfer `DEFAULT_ADMIN_ROLE`** from the deployer EOA to the multi-sig if they differ.
+8. **Revoke the deployer's roles** so the multi-sig is the sole admin (verify with `hasRole`).
 
 ### OpenZeppelin Dependencies
 
@@ -726,6 +877,7 @@ npx hardhat compile                       # compile contracts
 npx hardhat test                          # full unit suite (Mocha/Chai)
 npx hardhat test --grep "claimRewards"    # single test by name
 echidna test/MedesyActivityTracker.t.sol --contract TestMedesyActivityTracker --config echidna.yaml
+echidna test/ConsentSystem.t.sol --contract TestConsentSystem --config echidna.yaml
 docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 ```
 
@@ -749,6 +901,11 @@ docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 | Reward solvency | Allocation capped to funded pool | Unchecked accrual | Guarantees every visible balance is claimable; removes "IOU" risk entirely |
 | Claiming while paused | `claimRewards` exempt from pause | Full-contract pause | An emergency halt must never trap already-earned rewards |
 | Referral & identity mutability | Write-once, no admin override | Admin-correctable | Non-repudiable attribution is the core trust guarantee; corrections happen off-chain |
+| Consent mutability | Withdraw + re-grant as new records | Permanent like identity/referral | Consent is cyclical by nature (GDPR-style); append-only records + events preserve the full audit trail |
+| Consent recipient | Specific wallet address | Provider-category codes | Precise "who accessed what" audit trail; consistent with the address-based suite |
+| Consent expiry | Optional `expiresAt` per grant | Withdrawal-only | Time-bound consent is common in healthcare; the immutable contract couldn't gain the field later |
+| Consent duplicate policy | Revert while an active grant exists | Silent replace | Explicit withdraw-then-grant keeps the audit trail unambiguous |
+| Consent withdrawal access | Owner, role-free, pause-exempt | VERIFIED_ROLE-gated | A user must never be trapped in a consent they want to revoke (mirrors claim-while-paused) |
 | Batch cap | Hard 30-item limit, admin can lower | Unbounded or raisable | Predictable worst-case gas; prevents DoS; deterministic for schedulers |
 | Batch failure mode | Fail-fast, all-or-nothing | Skip invalid items | Partial application and silent skips corrupt reconciliation; a revert is unambiguous |
 | Token transfers | `SafeERC20` + balance-delta deposits | Raw `transfer`/`transferFrom` | Guards non-standard and fee-on-transfer tokens; industry standard |
@@ -757,4 +914,4 @@ docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 
 ---
 
-*Document version: reconciled against commit `c078f37` (2026-07-05). If contract interfaces change, update this document in the same PR — every function, event, and error named here must exist verbatim in `contracts/`.*
+*Document version: reconciled 2026-07-05 (phase 5 — adds `ConsentSystem`). If contract interfaces change, update this document in the same PR — every function, event, and error named here must exist verbatim in `contracts/`.*
