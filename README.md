@@ -691,7 +691,12 @@ npm run deploy:activity   # tracker only  → Base Mainnet   (:testnet variant e
 npm run deploy:referral   # referral only → Base Mainnet   (:testnet variant exists)
 ```
 
-Both deploy scripts (`scripts/deploy-*.js`) currently contain `0x...` placeholder addresses that **must be edited before running**.
+Deploy scripts read all constructor addresses from environment variables (`DEPLOY_ADMIN`, `DEPLOY_RELAYER`, `DEPLOY_PAUSER`, `DEPLOY_REWARDER`, `REWARD_TOKEN_ADDRESS` — see `.env.example`) and validate them before any network call. Guard rails enforced by `scripts/lib/deploy-utils.js`:
+
+- Missing or malformed addresses abort with an error naming the exact variable.
+- On **Base Mainnet**, `DEPLOY_ADMIN` must be a deployed contract (the Gnosis Safe) — an EOA admin refuses to deploy. On testnets an EOA admin only warns.
+- `REWARD_TOKEN_ADDRESS` must have code on any live network (it is immutable post-deploy).
+- After deployment, role custody is verified on-chain: every role sits with its intended address and the deployer holds nothing.
 
 ### Recommended Deployment Checklist
 

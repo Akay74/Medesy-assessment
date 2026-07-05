@@ -1,4 +1,5 @@
 const { ethers } = require('ethers');
+const crypto = require('crypto');
 
 /**
  * Build the bytes32 activity hash that gets anchored on-chain.
@@ -31,4 +32,18 @@ function hashIdentity(identity) {
     return ethers.id(JSON.stringify(identity));
 }
 
-module.exports = { hashActivity, hashIdentity };
+/**
+ * 128-bit CSPRNG nonce (hex) folded into every activity payload.
+ *
+ * Anchored hashes are globally unique on-chain, so a nonce collision surfaces
+ * as a failed anchor for a legitimate activity. Math.random() is not
+ * cryptographically secure and its small effective space invites birthday
+ * collisions at scale; 128 random bits make collisions practically impossible.
+ *
+ * @returns {string} 32 lowercase hex characters
+ */
+function generateNonce() {
+    return crypto.randomBytes(16).toString('hex');
+}
+
+module.exports = { hashActivity, hashIdentity, generateNonce };
