@@ -2,7 +2,7 @@ const express = require('express');
 const WalletService = require('./services/WalletService');
 const RelayerService = require('./services/RelayerService');
 const ActivityService = require('./services/ActivityService');
-const { hashActivity, hashIdentity } = require('./lib/hash');
+const { hashActivity, hashIdentity, generateNonce } = require('./lib/hash');
 const { ACTIVITY_TRACKER_ABI } = require('./abi');
 const config = require('./config');
 
@@ -72,6 +72,15 @@ app.post('/activity', async (req, res) => {
             return res.status(400).json({ error: 'userId and activityType required' });
         }
 
+        // Validate at the boundary: only known activity types may be anchored,
+        // so arbitrary strings never become legitimate-looking on-chain proofs.
+        const typeKey = String(activityType).toUpperCase();
+        if (!(typeKey in config.POINTS)) {
+            return res.status(400).json({
+                error: `Unknown activityType '${activityType}'. Allowed: ${Object.keys(config.POINTS).join(', ')}`
+            });
+        }
+
         const wallet = walletService.getWallet(userId);
         if (!wallet) {
             return res.status(404).json({ error: 'User not found. Create user first.' });
@@ -81,9 +90,9 @@ app.post('/activity', async (req, res) => {
         const activity = {
             userId,
             activityType,
-            points: points ?? config.POINTS[activityType.toUpperCase()] ?? 10,
+            points: points ?? config.POINTS[typeKey],
             timestamp: Date.now(),
-            nonce: Math.floor(Math.random() * 1e9)
+            nonce: generateNonce()
         };
         const activityHash = hashActivity(activity);
 
@@ -151,12 +160,14 @@ app.get('/users/:userId/activities', async (req, res) => {
     }
 });
 
-// Start server
-const PORT = config.PORT;
-app.listen(PORT, () => {
-    console.log(`Activity Tracker API running on port ${PORT}`);
-    console.log(`Network: ${config.NETWORK}`);
-    console.log(`Contract: ${config.CONTRACT_ADDRESS}`);
-});
+// Start server (only when run directly — tests require() the app without binding a port)
+if (require.main === module) {
+    const PORT = config.PORT;
+    app.listen(PORT, () => {
+        console.log(`Activity Tracker API running on port ${PORT}`);
+        console.log(`Network: ${config.NETWORK}`);
+        console.log(`Contract: ${config.CONTRACT_ADDRESS}`);
+    });
+}
 
 module.exports = app;

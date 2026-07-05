@@ -38,7 +38,7 @@ npm run deploy:activity   # ctor: (admin, relayer, pauser)
 npm run deploy:referral   # ctor: (admin, rewarder, relayer, rewardToken)
 npm run deploy:testnet    # same pair, to Base Sepolia (also *:testnet per contract)
 ```
-Mainnet scripts map to `hardhat run scripts/deploy-*.js --network base`; the `:testnet` variants use `--network baseSepolia`. Both deploy scripts have hardcoded `0x...` placeholder addresses that must be edited before running.
+Mainnet scripts map to `hardhat run scripts/deploy-*.js --network base`; the `:testnet` variants use `--network baseSepolia`. Constructor addresses come from env vars (`DEPLOY_ADMIN`, `DEPLOY_RELAYER`, `DEPLOY_PAUSER`, `DEPLOY_REWARDER`, `REWARD_TOKEN_ADDRESS`) validated by `scripts/lib/deploy-utils.js` — missing/malformed values fail fast before any network call; on Base Mainnet an EOA `DEPLOY_ADMIN` aborts (admin must be the Gnosis Safe); post-deploy role custody is verified on-chain automatically.
 
 Backend:
 ```bash
