@@ -18,7 +18,7 @@ The backend targets the `MedesyActivityTracker` ABI (hash anchoring, **no points
 
 **Attribution:** the relayer wallet holds `RELAYER_ROLE` and anchors via the on-behalf `anchorActivityFor`/`anchorIdentityFor` functions, passing the real user's address — so proofs are attributed on-chain to the **user**, not the relayer, while the relayer still pays gas. The public self-service entrypoints (`anchorActivity`, etc.) remain for users who submit their own transactions.
 
-The network differs by layer: `README.md` describes **Base** (Ethereum L2) as the target; `hardhat.config.js`, `src/config.js`, and `.env.example` are all configured for **Polygon Amoy** testnet. Confirm the intended network before deploying.
+The target network is **Base** (Ethereum L2, OP Stack) everywhere: Base Mainnet (chain 8453) for production, **Base Sepolia** (chain 84532) for staging. `hardhat.config.js` defines both networks; `src/config.js` and `.env.example` default to Base Sepolia.
 
 ## Commands
 
@@ -31,13 +31,14 @@ npx hardhat test --grep "claimRewards"                # single test by name
 ```
 Note: `npm test` runs `node scripts/test-flow.js` — a live-network integration script, **not** the Hardhat unit tests. Use `npx hardhat test` for the unit suite.
 
-Deployment (Polygon Amoy as configured):
+Deployment (Base):
 ```bash
-npm run deploy            # deploys both (activity then referral)
+npm run deploy            # deploys both (activity then referral) to Base Mainnet
 npm run deploy:activity   # ctor: (admin, relayer, pauser)
 npm run deploy:referral   # ctor: (admin, rewarder, relayer, rewardToken)
+npm run deploy:testnet    # same pair, to Base Sepolia (also *:testnet per contract)
 ```
-Each maps to `hardhat run scripts/deploy-*.js --network polygonAmoy`. Both deploy scripts have hardcoded `0x...` placeholder addresses that must be edited before running.
+Mainnet scripts map to `hardhat run scripts/deploy-*.js --network base`; the `:testnet` variants use `--network baseSepolia`. Both deploy scripts have hardcoded `0x...` placeholder addresses that must be edited before running.
 
 Backend:
 ```bash

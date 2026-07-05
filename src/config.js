@@ -1,9 +1,11 @@
 require('dotenv').config();
 
 module.exports = {
-    // Blockchain Configuration
-    NETWORK: process.env.NETWORK || 'polygon-amoy', // Polygon testnet
-    RPC_URL: process.env.RPC_URL || 'https://rpc-amoy.polygon.technology',
+    // Blockchain Configuration — Base (Ethereum L2, OP Stack).
+    // Defaults target Base Sepolia (staging); production sets NETWORK=base and
+    // RPC_URL=https://mainnet.base.org via the environment.
+    NETWORK: process.env.NETWORK || 'base-sepolia',
+    RPC_URL: process.env.RPC_URL || 'https://sepolia.base.org',
     
     // Contract Configuration
     CONTRACT_ADDRESS: process.env.CONTRACT_ADDRESS,

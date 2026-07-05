@@ -8,8 +8,11 @@
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
     "deploy": "npm run deploy:activity && npm run deploy:referral",
-    "deploy:activity": "hardhat run scripts/deploy-activity.js --network polygonAmoy",
-    "deploy:referral": "hardhat run scripts/deploy-referral.js --network polygonAmoy",
+    "deploy:activity": "hardhat run scripts/deploy-activity.js --network base",
+    "deploy:referral": "hardhat run scripts/deploy-referral.js --network base",
+    "deploy:testnet": "npm run deploy:activity:testnet && npm run deploy:referral:testnet",
+    "deploy:activity:testnet": "hardhat run scripts/deploy-activity.js --network baseSepolia",
+    "deploy:referral:testnet": "hardhat run scripts/deploy-referral.js --network baseSepolia",
     "test": "node scripts/test-flow.js"
   },
   "keywords": [],
