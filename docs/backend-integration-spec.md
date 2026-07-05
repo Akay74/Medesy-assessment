@@ -1,0 +1,117 @@
+# Backend Integration Spec — Medesy Contract Suite
+
+**Audience:** the main backend codebase team (owner: Seyi).
+**From:** blockchain/trust layer (owner: Akay).
+**Status:** v1 — covers `MedesyActivityTracker` and `ReferralSystem`. The Consent contract will be added to this spec when it ships.
+
+This repo (`medesy-activity-tracker-system`) contains the smart contracts, deployment tooling, and a development test harness (`src/`). The harness demonstrates the integration flow but **is not production code** — this document specifies what the production backend must implement, including the places where it must deliberately *not* copy the harness.
+
+---
+
+## 1. Integration Surface
+
+### Contracts & networks
+
+| Item | Value |
+|---|---|
+| Networks | Base Sepolia `84532` (staging) → Base Mainnet `8453` (production) |
+| RPC | `https://sepolia.base.org` / `https://mainnet.base.org` |
+| `MedesyActivityTracker` address | _TBD — filled in per network after deployment_ |
+| `ReferralSystem` address | _TBD — filled in per network after deployment_ |
+| ABI | `src/abi.js` in this repo (or compile `contracts/` with Hardhat and use the artifacts) |
+
+### Roles the backend's keys hold
+
+| Backend key | On-chain role | Can do | Cannot do |
+|---|---|---|---|
+| Relayer key | `RELAYER_ROLE` (both contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `registerReferralFor` | Grant roles, change parameters, pause, allocate rewards |
+| Reward engine key | `REWARD_ROLE` (ReferralSystem) | `allocateReward`, `batchAllocateRewards` (solvency-capped to the funded pool) | Anything else |
+
+Keep these as **two separate keys**. Neither ever holds `DEFAULT_ADMIN_ROLE` — admin is a Gnosis Safe (see `docs/admin-custody-and-incident-response.md`). If either key is compromised, the Safe revokes just that role; the other key and the admin remain unaffected.
+
+### Write API the backend calls
+
+```solidity
+// Activity proofs — attributed on-chain to `user`, relayer pays gas
+anchorActivityFor(address user, bytes32 activityHash)
+anchorActivityBatchFor(address user, bytes32[] activityHashes)   // ≤ getMaxBatchSize() (≤30), all distinct
+
+// One-time identity commitment per address (second call reverts IdentityAlreadySet)
+anchorIdentityFor(address user, bytes32 identityHash)
+
+// Referral attribution — write-once, immutable, no correction path on-chain
+registerReferralFor(address user, address referrer)
+
+// Reward settlement (REWARD_ROLE key)
+allocateReward(address referrer, uint256 amount)
+batchAllocateRewards(address[] referrers, uint256[] amounts)     // fail-fast: any zero amount reverts all
+```
+
+Failure semantics the backend must handle: batches are **all-or-nothing** (one duplicate hash reverts the whole batch — resubmit without the offending item); `DuplicateActivityAnchor` means the fingerprint was already anchored; `InsufficientRewardPool` means allocation would exceed the funded pool (fund via `depositRewardPool` first); `EnforcedPause` means writes are halted (claims stay open).
+
+### Read API (no role, no gas)
+
+`getActivityCount(user)`, `isActivityAnchored(hash)`, `getIdentityAnchor(user)`, `getReferrer(user)`, `getRewardBalance(referrer)`, `getReferralCount(referrer)`, `isRegistered(user)`, `getRewardPoolBalance()`, `getTotalAllocated()`, `getMaxBatchSize()`.
+
+**Activity history is event-sourced:** there is no on-chain activity list. Reconstruct per-user history by filtering `ActivityAnchored(user indexed, activityHash indexed, timestamp)` logs — see `src/services/ActivityService.js` for a working reference implementation.
+
+### Hash-preimage conventions
+
+The chain stores only `bytes32` fingerprints; the backend owns the preimages and must be able to re-derive them for verification. Current conventions (reference: `src/lib/hash.js`):
+
+```
+activityHash = keccak256(utf8(JSON.stringify({ userId, activityType, points, timestamp, nonce })))
+identityHash = keccak256(utf8(JSON.stringify(identityPayload)))
+```
+
+Requirements:
+- **Canonical serialization.** Key order in the JSON is part of the hash. Fix a canonical field order (or use a canonical-JSON library) and never change it without versioning the scheme.
+- **Uniqueness entropy.** Hashes are globally unique on-chain; fold a timestamp plus a nonce from a **CSPRNG** (`crypto.randomBytes`, not `Math.random()`) or a monotonic per-user counter into every activity payload so repeated activities of the same type produce distinct fingerprints.
+- **Persist the preimage.** Store the exact serialized payload (or enough to reproduce it byte-for-byte) with the anchor's tx hash, or the proof is unverifiable later.
+- **Never hash PII directly without entropy.** A hash of a low-entropy payload (e.g., a phone number) is brute-forceable; identity payloads must include a random commitment component.
+
+---
+
+## 2. Wallet Custody Requirements (do NOT copy the dev harness)
+
+The dev harness derives every user's private key as `sha256(userId + WALLET_SECRET)` and keeps wallets in an in-memory `Map`. Both properties are **prohibited in production**:
+
+1. **Key derivation:** use HKDF-SHA256 (or scrypt/Argon2id) with inputs: master secret **+ per-user random salt** (≥16 bytes, from a CSPRNG, generated at wallet creation). A leaked master secret alone must be insufficient to re-derive any user key without also exfiltrating the salt store. Plain `sha256(userId + globalSecret)` is a single point of compromise for every wallet, past and future.
+2. **Persistence:** the `(userId, walletAddress, salt, createdAt, derivationVersion)` record lives in the backend's operational database. Include a `derivationVersion` column from day one so the scheme can be migrated later without ambiguity.
+3. **Separation:** store the master secret (secrets manager) and the salt store (database) in different systems with different access paths, so one breach doesn't yield both.
+4. **The private key is derived on demand and never persisted** — only the address and salt are stored.
+
+**Target state (flagged, separate workstream):** a non-custodial model (ERC-4337 account abstraction or social recovery) so Medesy never holds a derivable user key at all. The custodial scheme above is the minimum bar for launch, not the end state.
+
+## 3. Secrets Management Requirements
+
+- `RELAYER_PRIVATE_KEY`, the reward-engine key, and `WALLET_SECRET` live in a managed secrets store with **access logging** — options, by hosting situation: the deploy platform's native encrypted config (Render/Railway/Fly/AWS), Infisical (open-source, free tier, self-hostable), or Doppler. File-based `.env` in production does not meet the bar.
+- Alerting on unexpected secret reads.
+- A rotation story per secret: relayer/reward keys are rotatable cheaply (grant role to new key via the Safe, revoke old); `WALLET_SECRET` is **not** freely rotatable once wallets exist — rotation requires a `derivationVersion` migration. Treat it accordingly (strongest storage, narrowest access).
+- These secrets never appear in this contracts repo, in CI logs, or in error messages.
+
+## 4. Relayer Operations
+
+- The relayer wallet pays gas for every anchor/registration. Monitor its ETH balance and alert below a floor sized from observed consumption (Base gas is cheap; the risk is silent depletion, not cost).
+- Handle nonce management for concurrent transactions (queue or use a per-tx nonce manager); the contracts impose no ordering requirements.
+- Treat `tx.wait()` receipts as the source of truth and persist `(payload, activityHash, txHash, blockNumber)` for every anchor.
+
+## 5. Incident Response (backend half)
+
+The on-chain half (emergency pause, role revocation via the Safe) is in `docs/admin-custody-and-incident-response.md`. The backend runbook must cover:
+
+| Leak | Immediate action | Follow-up |
+|---|---|---|
+| Relayer key | Ask Safe signers to `revokeRole(RELAYER_ROLE, oldKey)`; optionally `pause()` via pauser key first | Issue new key from secrets manager, `grantRole` to it, resume |
+| Reward-engine key | `revokeRole(REWARD_ROLE, oldKey)` via Safe (damage already bounded by pool solvency cap) | New key, re-grant |
+| `WALLET_SECRET` | Assess exposure window; keys are only derivable *with* salts — verify salt store integrity | If both leaked: derivation-version migration, re-issue user wallets, re-anchor identities on fresh addresses (on-chain anchors are append-only; the off-chain layer is the source of truth) |
+| Salt store | Not sufficient alone; verify master secret integrity | Rotate salts opportunistically via derivation-version migration |
+
+## 6. Checklist Before First Production Write
+
+- [ ] Relayer + reward keys generated inside the secrets manager, never exported to a laptop/repo.
+- [ ] Roles granted by the Safe: `RELAYER_ROLE` → relayer key (both contracts), `REWARD_ROLE` → reward key.
+- [ ] Wallet table with salts + `derivationVersion` in the operational DB; HKDF derivation implemented and unit-tested.
+- [ ] Canonical hash serialization implemented and round-trip-tested against anchored testnet fixtures.
+- [ ] Relayer gas monitoring + alerting live.
+- [ ] Incident runbook reviewed by both backend and blockchain owners.

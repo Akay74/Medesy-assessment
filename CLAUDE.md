@@ -10,7 +10,7 @@ Two independent, immutable (non-upgradeable, no proxy) Solidity contracts:
 - **`MedesyActivityTracker`** — anchors globally-unique activity hashes and a one-time identity hash per user; `Pausable`, `AccessControl` (`RELAYER_ROLE`/`PAUSER_ROLE`/admin).
 - **`ReferralSystem`** — records immutable user→referrer attribution and accrues ERC-20 reward balances that referrers self-claim; `Pausable` + reward-pool accounting.
 
-A Node.js/Express backend (`src/`) drives the activity tracker via a relayer.
+A Node.js/Express **development test harness** (`src/`) drives the activity tracker via a relayer. It exists to exercise the contracts during development — it is **not** the production backend. Production integration (real relayer, wallet derivation, persistence, secrets management) lives in Medesy's main backend codebase; the contract-facing requirements for it are specified in `docs/backend-integration-spec.md`.
 
 ## Backend ↔ contract ABI
 
@@ -77,8 +77,8 @@ structs.sol (SharedStructs library — IdentityAnchor only)
 - `allocateReward` / `batchAllocateRewards` (REWARD_ROLE) accrue balances and emit `RewardsAllocated(referrer, amount, newTotal)`; batch reverts on any zero amount (fail-fast). Allocations are solvency-capped: `_totalAllocated` (the outstanding liability, exposed via `getTotalAllocated`) can never exceed the funded pool, else `InsufficientRewardPool` — so every accrued reward is claimable. `claimRewards` pulls the caller's balance via `SafeERC20.safeTransfer` (CEI + `nonReentrant`) and is deliberately **not** `whenNotPaused` (pausing halts accrual/registration but never traps earned rewards). `depositRewardPool` funds the pool, crediting/emitting the actually-received amount (fee-on-transfer safe; `getRewardPoolBalance`).
 - Reward token is **immutable** (set at construction; no setter). Uses `Pausable` + `ReentrancyGuard` + `SafeERC20`.
 
-### Backend services (`src/`)
-- `WalletService` — deterministically derives a wallet per off-chain `userId` from `sha256(userId + WALLET_SECRET)`. In-memory `Map` only (not persisted).
+### Dev-harness services (`src/`) — not production code
+- `WalletService` — deterministically derives a wallet per off-chain `userId` from `sha256(userId + WALLET_SECRET)`. In-memory `Map` only (not persisted). **Demo-grade by design — not a pattern to copy**; the production derivation scheme (HKDF + per-user salt + persistence) is specified in `docs/backend-integration-spec.md`.
 - `RelayerService` — single relayer wallet (`RELAYER_PRIVATE_KEY`, must hold `RELAYER_ROLE`) anchors on users' behalf via the `*For` functions.
 - `ActivityService` — read-only queries; `getActivities` reads `ActivityAnchored` event logs.
 - `src/index.js` — Express API: `POST /users`, `POST /activity`, `POST /identity`, `GET /users/:userId/activities`. `src/config.js` holds network/contract config; `POINTS` is off-chain metadata folded into the activity hash.
@@ -94,4 +94,5 @@ structs.sol (SharedStructs library — IdentityAnchor only)
 - Revert with the shared custom errors from `GenericErrors`; do not introduce `require` string messages.
 - Keep on-chain data minimal — hashes/attribution/balances only. Never add PII, health data, or off-chain business logic to a contract (this is the core design constraint, see `Medesy_Trust_Architecture.md`).
 - On-chain anchors are **append-only and permanent by design** — identity anchors and referral attribution have no correction/reset/admin-override path (an editable "immutable" record would defeat the tamper-resistance guarantee). Mistaken anchors are remediated off-chain (the off-chain layer is the source of truth; e.g., re-issue the user a fresh address). Do not add such overrides.
-- `.env` holds secrets (`RELAYER_PRIVATE_KEY`, `WALLET_SECRET`, API keys); `.env.example` documents the keys.
+- **No production secrets in this repo — ever.** `.env` holds dev/testnet values only: `DEPLOYER_PRIVATE_KEY` (signs deployments, holds no on-chain role afterwards), `RELAYER_PRIVATE_KEY` + `WALLET_SECRET` (dev harness only), `ETHERSCAN_API_KEY`. Production secrets live in the main backend codebase behind its secrets manager. Deployments sign with `DEPLOYER_PRIVATE_KEY`; the relayer/admin/pauser/rewarder identities are constructor *addresses*.
+- On-chain admin custody: `DEFAULT_ADMIN_ROLE` on any non-testnet deployment must be a Gnosis Safe, never an EOA — see `docs/admin-custody-and-incident-response.md`.
