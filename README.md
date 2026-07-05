@@ -7,6 +7,8 @@
 > **Network:** Base (Ethereum Layer 2, EVM-compatible) — Base Mainnet `8453` production, Base Sepolia `84532` staging
 > **Deployment Model:** Standard immutable contracts — no proxy, no upgradeability
 
+> **Repository scope:** this repo contains the smart contracts, deployment tooling, and a development test harness (`src/`). The harness exists to exercise the contracts — production backend integration lives in Medesy's main backend codebase, built against `docs/backend-integration-spec.md`. **No production secret is ever stored in or required by this repo**; deployments sign with a dedicated `DEPLOYER_PRIVATE_KEY` that holds no on-chain role after deploy.
+
 ---
 
 ## Table of Contents
