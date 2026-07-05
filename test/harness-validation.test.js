@@ -1,5 +1,5 @@
 const { expect } = require("chai");
-const { generateNonce } = require("../src/lib/hash");
+const { generateNonce, hashAuditEvent } = require("../src/lib/hash");
 const { SCOPES, scopeMask, purposeCode } = require("../src/lib/consent");
 
 /**
@@ -58,6 +58,27 @@ describe("Dev harness API validation", function () {
         expect(body.error).to.include("User not found");
     });
 
+    it("rejects an unknown audit action with 400 and lists the allowed actions", async function () {
+        const res = await fetch(`${baseUrl}/audit`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ actorId: "a1", action: "TOTALLY_MADE_UP", subjectId: "patient-1" }),
+        });
+        expect(res.status).to.equal(400);
+        const body = await res.json();
+        expect(body.error).to.include("TOTALLY_MADE_UP");
+        expect(body.error).to.include("CARE_PLAN_UPDATED");
+    });
+
+    it("accepts a known audit action case-insensitively (passes validation, fails on unknown actor)", async function () {
+        const res = await fetch(`${baseUrl}/audit`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ actorId: "no-such-actor", action: "care_plan_updated", subjectId: "patient-1" }),
+        });
+        expect(res.status).to.equal(404); // past the allowlist, stopped at wallet lookup
+    });
+
     it("consent endpoints return 503 when no ConsentSystem is configured", async function () {
         const res = await fetch(`${baseUrl}/consent`, {
             method: "POST",
@@ -84,6 +105,35 @@ describe("Consent scope/purpose registry", function () {
 
     it("purpose codes are 32-byte keccak identifiers", function () {
         expect(purposeCode("CONSULTATION")).to.match(/^0x[0-9a-f]{64}$/);
+    });
+});
+
+describe("hashAuditEvent", function () {
+    const base = {
+        actor: "staff-7",
+        action: "CARE_PLAN_UPDATED",
+        subjectId: "patient-42",
+        reason: "dosage adjustment",
+        previousStateHash: "0xaaa",
+        newStateHash: "0xbbb",
+        timestamp: 1751700000000,
+        nonce: "deadbeefdeadbeefdeadbeefdeadbeef",
+    };
+
+    it("is deterministic for identical payloads (verifiability)", function () {
+        expect(hashAuditEvent({ ...base })).to.equal(hashAuditEvent({ ...base }));
+    });
+
+    it("changes when any field changes — including the state-chain hashes", function () {
+        const h = hashAuditEvent(base);
+        expect(hashAuditEvent({ ...base, actor: "staff-8" })).to.not.equal(h);
+        expect(hashAuditEvent({ ...base, previousStateHash: "0xccc" })).to.not.equal(h);
+        expect(hashAuditEvent({ ...base, newStateHash: "0xccc" })).to.not.equal(h);
+        expect(hashAuditEvent({ ...base, reason: null })).to.not.equal(h);
+    });
+
+    it("returns a bytes32 hex hash", function () {
+        expect(hashAuditEvent(base)).to.match(/^0x[0-9a-f]{64}$/);
     });
 });
 

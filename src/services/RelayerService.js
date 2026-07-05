@@ -97,6 +97,30 @@ class RelayerService {
         }
     }
 
+    /**
+     * Anchor an internal audit-event hash (care-plan edit, referral edit, …).
+     * Separate on-chain registry from user activities.
+     * @param {string} actorAddress - who performed the operational action
+     * @param {string} auditHash - bytes32 keccak-256 hash from hashAuditEvent()
+     */
+    async anchorAudit(actorAddress, auditHash) {
+        try {
+            const tx = await this.contract.anchorAuditFor(actorAddress, auditHash);
+            const receipt = await tx.wait();
+
+            return {
+                success: true,
+                txHash: receipt.hash,
+                blockNumber: receipt.blockNumber,
+                gasUsed: receipt.gasUsed.toString(),
+                auditHash
+            };
+        } catch (error) {
+            console.error(`Failed to anchor audit event:`, error.message);
+            return { success: false, error: error.message };
+        }
+    }
+
     /** Relayer's native-token balance (used to fund gas). */
     async getBalance() {
         const balance = await this.provider.getBalance(this.relayerWallet.address);

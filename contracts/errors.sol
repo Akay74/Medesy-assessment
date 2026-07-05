@@ -34,6 +34,12 @@ interface GenericErrors {
     /// @notice Thrown when an identity hash is already set for an address.
     error IdentityAlreadySet();
 
+    /// @notice Thrown when an audit hash is zero.
+    error InvalidAuditHash();
+
+    /// @notice Thrown when an audit hash has already been anchored (global uniqueness).
+    error DuplicateAuditAnchor();
+
     // ----------------------- Referral System errors ------------------------
 
     /// @notice Thrown when a user tries to refer themselves.

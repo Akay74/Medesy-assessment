@@ -2,7 +2,7 @@
 
 **Audience:** the main backend codebase team (owner: Seyi).
 **From:** blockchain/trust layer (owner: Akay).
-**Status:** v2 — covers `MedesyActivityTracker`, `ReferralSystem`, and `ConsentSystem` (§6).
+**Status:** v3 — covers `MedesyActivityTracker` (including audit anchoring, §1a), `ReferralSystem`, and `ConsentSystem` (§6).
 
 This repo (`medesy-activity-tracker-system`) contains the smart contracts, deployment tooling, and a development test harness (`src/`). The harness demonstrates the integration flow but **is not production code** — this document specifies what the production backend must implement, including the places where it must deliberately *not* copy the harness.
 
@@ -25,7 +25,7 @@ This repo (`medesy-activity-tracker-system`) contains the smart contracts, deplo
 
 | Backend key | On-chain role | Can do | Cannot do |
 |---|---|---|---|
-| Relayer key | `RELAYER_ROLE` (all three contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `registerReferralFor`, `grantConsentFor`, `withdrawConsentFor` | Grant roles, change parameters, pause, allocate rewards |
+| Relayer key | `RELAYER_ROLE` (all three contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `anchorAuditFor`, `anchorAuditBatchFor`, `registerReferralFor`, `grantConsentFor`, `withdrawConsentFor` | Grant roles, change parameters, pause, allocate rewards |
 | Reward engine key | `REWARD_ROLE` (ReferralSystem) | `allocateReward`, `batchAllocateRewards` (solvency-capped to the funded pool) | Anything else |
 
 Keep these as **two separate keys**. Neither ever holds `DEFAULT_ADMIN_ROLE` — admin is a Gnosis Safe (see `docs/admin-custody-and-incident-response.md`). If either key is compromised, the Safe revokes just that role; the other key and the admin remain unaffected.
@@ -50,9 +50,35 @@ batchAllocateRewards(address[] referrers, uint256[] amounts)     // fail-fast: a
 
 Failure semantics the backend must handle: batches are **all-or-nothing** (one duplicate hash reverts the whole batch — resubmit without the offending item); `DuplicateActivityAnchor` means the fingerprint was already anchored; `InsufficientRewardPool` means allocation would exceed the funded pool (fund via `depositRewardPool` first); `EnforcedPause` means writes are halted (claims stay open).
 
+### 1a. Audit anchoring — the internal operational trail
+
+Every significant operational action (care-plan edit, referral edit, consent withdrawal with its reason) must be anchored as a tamper-evident proof:
+
+```solidity
+anchorAuditFor(address actor, bytes32 auditHash)            // relayer-only; separate registry from activities
+anchorAuditBatchFor(address actor, bytes32[] auditHashes)   // fail-fast, same batch cap
+```
+
+Preimage convention (`hashAuditEvent` in `src/lib/hash.js` — mirror exactly, canonical field order is part of the hash):
+
+```
+auditHash = keccak256(utf8(JSON.stringify({
+  actor, action, subjectId, reason,
+  previousStateHash, newStateHash,   // chain each edit to the record state before/after
+  timestamp, nonce                   // nonce from a CSPRNG
+})))
+```
+
+Requirements:
+- **State chaining:** compute `previousStateHash`/`newStateHash` over the canonical serialization of the edited record before and after the change — this is what makes an edit history independently verifiable, not just the fact that "an edit happened."
+- **Action codes:** `CARE_PLAN_UPDATED`, `REFERRAL_EDITED`, `CONSENT_WITHDRAWN` — extend by appending, same registry discipline as consent purposes/scopes.
+- **`actor` is who performed the action** (staff/provider/system identity's wallet), not the affected patient; the patient appears as `subjectId` inside the preimage only. `AuditAnchored` events filtered by `actor` are the per-actor trail; per-patient views are indexed off-chain from persisted preimages.
+- Persist the exact serialized payload with the tx hash (same rule as activity anchors).
+- There is **no self-service path** for audit anchoring — it is a platform function; only the relayer key can write it.
+
 ### Read API (no role, no gas)
 
-`getActivityCount(user)`, `isActivityAnchored(hash)`, `getIdentityAnchor(user)`, `getReferrer(user)`, `getRewardBalance(referrer)`, `getReferralCount(referrer)`, `isRegistered(user)`, `getRewardPoolBalance()`, `getTotalAllocated()`, `getMaxBatchSize()`.
+`getActivityCount(user)`, `isActivityAnchored(hash)`, `getAuditCount(actor)`, `isAuditAnchored(hash)`, `getIdentityAnchor(user)`, `getReferrer(user)`, `getRewardBalance(referrer)`, `getReferralCount(referrer)`, `isRegistered(user)`, `getRewardPoolBalance()`, `getTotalAllocated()`, `getMaxBatchSize()`.
 
 **Activity history is event-sourced:** there is no on-chain activity list. Reconstruct per-user history by filtering `ActivityAnchored(user indexed, activityHash indexed, timestamp)` logs — see `src/services/ActivityService.js` for a working reference implementation.
 
@@ -162,6 +188,7 @@ The contract treats `purpose` (bytes32) and `dataScopes` (uint256 bitmask) as op
 - [ ] Relayer + reward keys generated inside the secrets manager, never exported to a laptop/repo.
 - [ ] Roles granted by the Safe: `RELAYER_ROLE` → relayer key (all three contracts), `REWARD_ROLE` → reward key.
 - [ ] Every context hand-off path in the Context Engine gates on `isConsentActive` (§6) — no release without an active covering consent.
+- [ ] Every operational edit path (care plans, referrals, consent withdrawals) anchors an audit hash per §1a, with state chaining implemented and preimages persisted.
 - [ ] Wallet table with salts + `derivationVersion` in the operational DB; HKDF derivation implemented and unit-tested.
 - [ ] Canonical hash serialization implemented and round-trip-tested against anchored testnet fixtures.
 - [ ] Relayer gas monitoring + alerting live.

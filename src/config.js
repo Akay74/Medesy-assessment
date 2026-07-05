@@ -30,5 +30,13 @@ module.exports = {
         APPOINTMENT_FULFILLED: 10,
         ARTICLES_READ: 5,
         PRESCRIPTION_COLLECTED: 15
-    }
+    },
+
+    // Internal audit-trail action codes (see docs/backend-integration-spec.md).
+    // Extend by appending; the code is folded into the anchored audit hash.
+    AUDIT_ACTIONS: [
+        'CARE_PLAN_UPDATED',
+        'REFERRAL_EDITED',
+        'CONSENT_WITHDRAWN'
+    ]
 };

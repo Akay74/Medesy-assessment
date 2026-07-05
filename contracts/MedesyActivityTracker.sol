@@ -8,10 +8,12 @@ import "./structs.sol";
 
 /**
  * @title MedesyActivityTracker
- * @notice Immutable, non-upgradeable contract for healthcare activity tracking and identity anchoring.
- * @dev Anchors globally-unique activity hashes (duplicate hashes revert) and a one-time identity
- *      hash per address. Activity history is read from `ActivityAnchored` events rather than stored
- *      on-chain, keeping per-anchor gas low. Anchoring exists in a caller-attributed form and a
+ * @notice Immutable, non-upgradeable contract for healthcare activity tracking, identity
+ *         anchoring, and the internal operational audit trail.
+ * @dev Anchors globally-unique activity hashes (duplicate hashes revert), a one-time identity
+ *      hash per address, and relayer-only audit hashes in a separate registry. History is read
+ *      from `ActivityAnchored`/`AuditAnchored` events rather than stored on-chain, keeping
+ *      per-anchor gas low. Activity anchoring exists in a caller-attributed form and a
  *      RELAYER_ROLE-gated on-behalf form so a backend relayer can attribute proofs to the real actor.
  * @custom:security-contact See security policy.
  */
@@ -38,6 +40,14 @@ contract MedesyActivityTracker is IMedesyActivityTracker, AccessControl, Pausabl
 
     /// @dev Global registry of anchored hashes — enforces cross-user uniqueness.
     mapping(bytes32 => bool) private _activityAnchors;
+
+    /// @dev Number of audit events attributed to each actor. Separate from
+    ///      _activityCount so internal audit anchors never inflate a user's
+    ///      activity history.
+    mapping(address => uint256) private _auditCount;
+
+    /// @dev Global registry of anchored audit hashes (separate from activities).
+    mapping(bytes32 => bool) private _auditAnchors;
 
     /// @dev One-time identity anchor per address.
     mapping(address => SharedStructs.IdentityAnchor) private _identityAnchors;
@@ -96,6 +106,27 @@ contract MedesyActivityTracker is IMedesyActivityTracker, AccessControl, Pausabl
         _anchorIdentity(user, identityHash);
     }
 
+    // ------------------------- Audit anchoring (relayer-only) -------------------------
+    // The internal audit trail (care-plan edits, referral edits, consent-withdrawal
+    // reasons) is a platform function — no VERIFIED_ROLE self-service path by design.
+
+    /// @inheritdoc IMedesyActivityTracker
+    function anchorAuditFor(address actor, bytes32 auditHash) external onlyRole(RELAYER_ROLE) whenNotPaused {
+        if (actor == address(0)) revert InvalidAddress();
+        _anchorAudit(actor, auditHash);
+    }
+
+    /// @inheritdoc IMedesyActivityTracker
+    function anchorAuditBatchFor(address actor, bytes32[] calldata auditHashes) external onlyRole(RELAYER_ROLE) whenNotPaused {
+        if (actor == address(0)) revert InvalidAddress();
+        uint256 length = auditHashes.length;
+        if (length == 0) revert EmptyBatch();
+        if (length > _maxBatchSize) revert BatchLimitExceeded();
+        for (uint256 i = 0; i < length; i++) {
+            _anchorAudit(actor, auditHashes[i]);
+        }
+    }
+
     // ------------------------------- Administration -------------------------------
 
     /// @inheritdoc IMedesyActivityTracker
@@ -126,6 +157,16 @@ contract MedesyActivityTracker is IMedesyActivityTracker, AccessControl, Pausabl
     /// @inheritdoc IMedesyActivityTracker
     function isActivityAnchored(bytes32 activityHash) external view returns (bool) {
         return _activityAnchors[activityHash];
+    }
+
+    /// @inheritdoc IMedesyActivityTracker
+    function getAuditCount(address actor) external view returns (uint256) {
+        return _auditCount[actor];
+    }
+
+    /// @inheritdoc IMedesyActivityTracker
+    function isAuditAnchored(bytes32 auditHash) external view returns (bool) {
+        return _auditAnchors[auditHash];
     }
 
     /// @inheritdoc IMedesyActivityTracker
@@ -162,6 +203,16 @@ contract MedesyActivityTracker is IMedesyActivityTracker, AccessControl, Pausabl
         for (uint256 i = 0; i < length; i++) {
             _anchorActivity(user, activityHashes[i]);
         }
+    }
+
+    function _anchorAudit(address actor, bytes32 auditHash) internal {
+        if (auditHash == bytes32(0)) revert InvalidAuditHash();
+        if (_auditAnchors[auditHash]) revert DuplicateAuditAnchor();
+        _auditAnchors[auditHash] = true;
+        unchecked {
+            _auditCount[actor] += 1;
+        }
+        emit AuditAnchored(actor, auditHash, block.timestamp);
     }
 
     function _anchorIdentity(address user, bytes32 identityHash) internal {
