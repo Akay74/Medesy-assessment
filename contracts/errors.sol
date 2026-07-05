@@ -47,4 +47,22 @@ interface GenericErrors {
 
     /// @notice Thrown when an allocation would exceed the funded reward pool balance.
     error InsufficientRewardPool();
+
+    // ----------------------- Consent System errors -------------------------
+
+    /// @notice Thrown when a user tries to grant consent to themselves.
+    error SelfConsent();
+
+    /// @notice Thrown when an active consent already exists for the same
+    ///         (user, recipient, purpose) — withdraw first, then re-grant.
+    error ConsentAlreadyActive();
+
+    /// @notice Thrown when a consent id does not exist.
+    error ConsentNotFound();
+
+    /// @notice Thrown when acting on a consent that is withdrawn or expired.
+    error ConsentNotActive();
+
+    /// @notice Thrown when the caller does not own the consent being withdrawn.
+    error NotConsentOwner();
 }

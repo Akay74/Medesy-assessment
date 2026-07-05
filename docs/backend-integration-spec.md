@@ -2,7 +2,7 @@
 
 **Audience:** the main backend codebase team (owner: Seyi).
 **From:** blockchain/trust layer (owner: Akay).
-**Status:** v1 — covers `MedesyActivityTracker` and `ReferralSystem`. The Consent contract will be added to this spec when it ships.
+**Status:** v2 — covers `MedesyActivityTracker`, `ReferralSystem`, and `ConsentSystem` (§6).
 
 This repo (`medesy-activity-tracker-system`) contains the smart contracts, deployment tooling, and a development test harness (`src/`). The harness demonstrates the integration flow but **is not production code** — this document specifies what the production backend must implement, including the places where it must deliberately *not* copy the harness.
 
@@ -18,13 +18,14 @@ This repo (`medesy-activity-tracker-system`) contains the smart contracts, deplo
 | RPC | `https://sepolia.base.org` / `https://mainnet.base.org` |
 | `MedesyActivityTracker` address | _TBD — filled in per network after deployment_ |
 | `ReferralSystem` address | _TBD — filled in per network after deployment_ |
+| `ConsentSystem` address | _TBD — filled in per network after deployment_ |
 | ABI | `src/abi.js` in this repo (or compile `contracts/` with Hardhat and use the artifacts) |
 
 ### Roles the backend's keys hold
 
 | Backend key | On-chain role | Can do | Cannot do |
 |---|---|---|---|
-| Relayer key | `RELAYER_ROLE` (both contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `registerReferralFor` | Grant roles, change parameters, pause, allocate rewards |
+| Relayer key | `RELAYER_ROLE` (all three contracts) | `anchorActivityFor`, `anchorActivityBatchFor`, `anchorIdentityFor`, `registerReferralFor`, `grantConsentFor`, `withdrawConsentFor` | Grant roles, change parameters, pause, allocate rewards |
 | Reward engine key | `REWARD_ROLE` (ReferralSystem) | `allocateReward`, `batchAllocateRewards` (solvency-capped to the funded pool) | Anything else |
 
 Keep these as **two separate keys**. Neither ever holds `DEFAULT_ADMIN_ROLE` — admin is a Gnosis Safe (see `docs/admin-custody-and-incident-response.md`). If either key is compromised, the Safe revokes just that role; the other key and the admin remain unaffected.
@@ -107,10 +108,60 @@ The on-chain half (emergency pause, role revocation via the Safe) is in `docs/ad
 | `WALLET_SECRET` | Assess exposure window; keys are only derivable *with* salts — verify salt store integrity | If both leaked: derivation-version migration, re-issue user wallets, re-anchor identities on fresh addresses (on-chain anchors are append-only; the off-chain layer is the source of truth) |
 | Salt store | Not sufficient alone; verify master secret integrity | Rotate salts opportunistically via derivation-version migration |
 
-## 6. Checklist Before First Production Write
+## 6. ConsentSystem Integration — the Context Engine's Gate
+
+Every context hand-off to a participant (doctor, pharmacy, lab, …) must be gated:
+
+```
+before releasing context:
+    active = ConsentSystem.isConsentActive(userWallet, recipientWallet, purposeCode, requestedScopes)
+    if (!active) → do not release; prompt the user for consent instead
+```
+
+`isConsentActive` is a free view call: true iff the user has an unwithdrawn, unexpired consent to that recipient for that purpose covering **every** requested scope flag (subset semantics — request only the scopes about to be shared, not the full grant).
+
+### Write API (relayer key)
+
+```solidity
+grantConsentFor(address user, address recipient, bytes32 purpose, uint256 dataScopes, uint64 expiresAt) returns (uint256 consentId)
+withdrawConsentFor(address user, uint256 consentId)   // reverts NotConsentOwner unless user owns it
+```
+
+Semantics the backend must handle:
+- **One active consent per (user, recipient, purpose).** Granting while one is active reverts `ConsentAlreadyActive` — to change scopes, withdraw first, then re-grant (two transactions, unambiguous audit trail).
+- **Re-grant after withdrawal/expiry is normal** and produces a new `consentId` — persist the latest id per triple; never assume ids are stable across re-grants.
+- **Expired consents cannot be withdrawn** (`ConsentNotActive`) — they are already inactive; just re-grant when the user consents again.
+- **Withdrawal works even while the contract is paused.** A pause halts new grants only — never block a user's withdrawal request in the backend because on-chain writes are "paused."
+- `expiresAt` is unix seconds; 0 = active until withdrawn; a past value reverts `InvalidInput`.
+
+### Purpose & scope registry (canonical, shared)
+
+The contract treats `purpose` (bytes32) and `dataScopes` (uint256 bitmask) as opaque. The canonical registry lives in `src/lib/consent.js` and must be mirrored exactly:
+
+| Purpose code | Value |
+|---|---|
+| `CONSULTATION`, `REFERRAL`, `PHARMACY_FULFILMENT`, `LAB_PROCESSING`, `CARE_COORDINATION` | `keccak256(utf8(name))` (`ethers.id(name)`) |
+
+| Scope flag | Bit |
+|---|---|
+| `MEDICAL_HISTORY` | `1 << 0` |
+| `LAB_RESULTS` | `1 << 1` |
+| `PRESCRIPTIONS` | `1 << 2` |
+| `RECOVERY_UPDATES` | `1 << 3` |
+| `BEHAVIOURAL_CONTEXT` | `1 << 4` |
+| `LIFE_CONTEXT` | `1 << 5` |
+
+**Extend by appending; never renumber an existing flag** — anchored consents reference these values forever. Additions must land in `src/lib/consent.js` and this table in the same change.
+
+### Audit trail / dashboards
+
+`ConsentGranted(consentId indexed, user indexed, recipient indexed, purpose, dataScopes, expiresAt)` and `ConsentWithdrawn(consentId indexed, user indexed, recipient indexed, purpose)` are the complete history. Filter by `user` for the user's trust dashboard ("who can see what"), by `recipient` for a provider's access audit, and join grant↔withdraw on `consentId`. Reference implementation: `src/services/ConsentService.js`.
+
+## 7. Checklist Before First Production Write
 
 - [ ] Relayer + reward keys generated inside the secrets manager, never exported to a laptop/repo.
-- [ ] Roles granted by the Safe: `RELAYER_ROLE` → relayer key (both contracts), `REWARD_ROLE` → reward key.
+- [ ] Roles granted by the Safe: `RELAYER_ROLE` → relayer key (all three contracts), `REWARD_ROLE` → reward key.
+- [ ] Every context hand-off path in the Context Engine gates on `isConsentActive` (§6) — no release without an active covering consent.
 - [ ] Wallet table with salts + `derivationVersion` in the operational DB; HKDF derivation implemented and unit-tested.
 - [ ] Canonical hash serialization implemented and round-trip-tested against anchored testnet fixtures.
 - [ ] Relayer gas monitoring + alerting live.

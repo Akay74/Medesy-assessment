@@ -1,9 +1,12 @@
 const express = require('express');
+const { ethers } = require('ethers');
 const WalletService = require('./services/WalletService');
 const RelayerService = require('./services/RelayerService');
 const ActivityService = require('./services/ActivityService');
+const ConsentService = require('./services/ConsentService');
 const { hashActivity, hashIdentity, generateNonce } = require('./lib/hash');
-const { ACTIVITY_TRACKER_ABI } = require('./abi');
+const { scopeMask, purposeCode } = require('./lib/consent');
+const { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI } = require('./abi');
 const config = require('./config');
 
 // Initialize services
@@ -19,6 +22,10 @@ const activityService = new ActivityService(
     ACTIVITY_TRACKER_ABI,
     config.RPC_URL
 );
+// Consent endpoints activate only when a ConsentSystem deployment is configured.
+const consentService = ethers.isAddress(config.CONSENT_CONTRACT_ADDRESS)
+    ? new ConsentService(config.CONSENT_CONTRACT_ADDRESS, CONSENT_SYSTEM_ABI, config.RPC_URL, config.RELAYER_PRIVATE_KEY)
+    : null;
 
 // Express
 const app = express();
@@ -157,6 +164,102 @@ app.get('/users/:userId/activities', async (req, res) => {
         res.json({ success: true, userId, count, activities });
     } catch (error) {
         res.status(500).json({ error: error.message });
+    }
+});
+
+// Consent endpoints (smoke-test surface for ConsentSystem; the production
+// gate lives in the main backend — see docs/backend-integration-spec.md)
+
+function requireConsentService(res) {
+    if (!consentService) {
+        res.status(503).json({ error: 'ConsentSystem not configured. Set CONSENT_CONTRACT_ADDRESS.' });
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Grant consent on behalf of a user.
+ * POST /consent
+ * Body: { userId, recipient: address, purpose: name, scopes: [names], expiresAt?: unixSeconds }
+ */
+app.post('/consent', async (req, res) => {
+    try {
+        if (!requireConsentService(res)) return;
+        const { userId, recipient, purpose, scopes, expiresAt } = req.body;
+
+        if (!userId || !recipient || !purpose || !Array.isArray(scopes) || scopes.length === 0) {
+            return res.status(400).json({ error: 'userId, recipient, purpose and non-empty scopes[] required' });
+        }
+        if (!ethers.isAddress(recipient)) {
+            return res.status(400).json({ error: `recipient '${recipient}' is not a valid address` });
+        }
+
+        const wallet = walletService.getWallet(userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found. Create user first.' });
+        }
+
+        // purposeCode/scopeMask throw on unknown names — validated at the boundary.
+        const result = await consentService.grantConsent(
+            wallet.address, recipient, purposeCode(purpose), scopeMask(scopes), expiresAt ?? 0
+        );
+        res.json(result);
+    } catch (error) {
+        const status = /Unknown (scope|purpose)/.test(error.message) ? 400 : 500;
+        res.status(status).json({ error: error.message });
+    }
+});
+
+/**
+ * Withdraw a user's consent.
+ * POST /consent/withdraw
+ * Body: { userId, consentId }
+ */
+app.post('/consent/withdraw', async (req, res) => {
+    try {
+        if (!requireConsentService(res)) return;
+        const { userId, consentId } = req.body;
+
+        if (!userId || !consentId) {
+            return res.status(400).json({ error: 'userId and consentId required' });
+        }
+        const wallet = walletService.getWallet(userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+
+        const result = await consentService.withdrawConsent(wallet.address, consentId);
+        res.json(result);
+    } catch (error) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
+/**
+ * The gate: is consent active for this user → recipient / purpose / scopes?
+ * GET /consent/status?userId=&recipient=&purpose=&scopes=A,B
+ */
+app.get('/consent/status', async (req, res) => {
+    try {
+        if (!requireConsentService(res)) return;
+        const { userId, recipient, purpose, scopes } = req.query;
+
+        if (!userId || !recipient || !purpose || !scopes) {
+            return res.status(400).json({ error: 'userId, recipient, purpose and scopes query params required' });
+        }
+        const wallet = walletService.getWallet(userId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'User not found' });
+        }
+
+        const active = await consentService.isConsentActive(
+            wallet.address, recipient, purposeCode(purpose), scopeMask(scopes.split(','))
+        );
+        res.json({ success: true, active });
+    } catch (error) {
+        const status = /Unknown (scope|purpose)/.test(error.message) ? 400 : 500;
+        res.status(status).json({ error: error.message });
     }
 });
 
