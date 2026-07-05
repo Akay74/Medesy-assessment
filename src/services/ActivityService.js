@@ -49,6 +49,34 @@ class ActivityService {
         }));
     }
 
+    /** Total number of audit events attributed to `actor`. */
+    async getAuditCount(actor) {
+        const count = await this.contract.getAuditCount(actor);
+        return Number(count);
+    }
+
+    /** Whether a specific audit hash has ever been anchored. */
+    async isAuditAnchored(auditHash) {
+        return this.contract.isAuditAnchored(auditHash);
+    }
+
+    /**
+     * Audit-event history for `actor`, reconstructed from AuditAnchored events.
+     * @param {string} actor
+     * @param {number} [fromBlock=0]
+     */
+    async getAuditEvents(actor, fromBlock = 0) {
+        const filter = this.contract.filters.AuditAnchored(actor);
+        const logs = await this.contract.queryFilter(filter, fromBlock, 'latest');
+        return logs.map((log) => ({
+            auditHash: log.args.auditHash,
+            timestamp: Number(log.args.timestamp),
+            date: new Date(Number(log.args.timestamp) * 1000).toISOString(),
+            blockNumber: log.blockNumber,
+            txHash: log.transactionHash
+        }));
+    }
+
     /** Identity anchor record for `address` (identityHash, timestamp, isSet). */
     async getIdentityAnchor(address) {
         const anchor = await this.contract.getIdentityAnchor(address);

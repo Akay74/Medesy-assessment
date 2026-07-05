@@ -256,6 +256,8 @@ Both contracts are **standard immutable deployments** — no proxy pattern, no u
 | `InvalidActivityHash()` | Activity hash is `bytes32(0)` |
 | `DuplicateActivityAnchor()` | Hash already anchored (global uniqueness) |
 | `IdentityAlreadySet()` | Address already has an identity anchor |
+| `InvalidAuditHash()` | Audit hash is `bytes32(0)` |
+| `DuplicateAuditAnchor()` | Audit hash already anchored (separate global registry) |
 
 **Referral System errors:**
 
@@ -328,6 +330,8 @@ Activity history is deliberately **not** stored on-chain — it is reconstructed
 |---|---|---|
 | `_activityCount` | `mapping(address => uint256)` | Number of activities attributed to each address |
 | `_activityAnchors` | `mapping(bytes32 => bool)` | Global registry of anchored hashes (cross-user uniqueness) |
+| `_auditCount` | `mapping(address => uint256)` | Number of audit events attributed to each actor — separate, so audit anchors never inflate activity history |
+| `_auditAnchors` | `mapping(bytes32 => bool)` | Global registry of anchored audit hashes (separate from activities) |
 | `_identityAnchors` | `mapping(address => SharedStructs.IdentityAnchor)` | One-time identity anchor per address |
 | `_maxBatchSize` | `uint256` | Current max batch size (admin-adjustable, ≤ 30) |
 
@@ -359,11 +363,20 @@ Grants `DEFAULT_ADMIN_ROLE`, `RELAYER_ROLE`, and `PAUSER_ROLE` respectively; set
 | `anchorActivityBatchFor(address user, bytes32[] activityHashes)` | Batch version for one user. |
 | `anchorIdentityFor(address user, bytes32 identityHash)` | One-time identity anchor on behalf of `user`. |
 
+**Audit anchoring — internal operational trail (`RELAYER_ROLE` + `whenNotPaused`):**
+
+Internal operational actions (care-plan edits, referral edits, consent-withdrawal reasons) are anchored as tamper-evident proofs in a **separate registry** from user activities, so audit anchors never pollute activity counts or history. Deliberately **relayer-only** — the audit trail is a platform function, so there is no `VERIFIED_ROLE` self-service path. The hash preimage convention (`hashAuditEvent`: actor, action, subjectId, reason, previousStateHash, newStateHash, timestamp, nonce) chains each edit to the record state before and after it.
+
+| Function | Description |
+|---|---|
+| `anchorAuditFor(address actor, bytes32 auditHash)` | Anchors one audit hash attributed to `actor`. Rejects zero and duplicate hashes. |
+| `anchorAuditBatchFor(address actor, bytes32[] auditHashes)` | Batch version. Fail-fast, all-or-nothing, same batch cap. |
+
 **Administration:**
 
 | Function | Role | Description |
 |---|---|---|
-| `pause()` / `unpause()` | `PAUSER_ROLE` | Halts / resumes all anchoring. |
+| `pause()` / `unpause()` | `PAUSER_ROLE` | Halts / resumes all anchoring (activity, identity, and audit). |
 | `setMaxBatchSize(uint256 newSize)` | `ADMIN_ROLE` | Sets the live batch cap; must be `1..30`. Emits `MaxBatchSizeUpdated`. |
 
 **View Functions (public, no role required):**
@@ -372,6 +385,8 @@ Grants `DEFAULT_ADMIN_ROLE`, `RELAYER_ROLE`, and `PAUSER_ROLE` respectively; set
 |---|---|
 | `getActivityCount(address user)` | Total activities attributed to `user` |
 | `isActivityAnchored(bytes32 activityHash)` | Whether the hash has ever been anchored |
+| `getAuditCount(address actor)` | Total audit events attributed to `actor` |
+| `isAuditAnchored(bytes32 auditHash)` | Whether the audit hash has ever been anchored (separate registry) |
 | `getIdentityAnchor(address user)` | `IdentityAnchor { identityHash, timestamp, isSet }` |
 | `getMaxBatchSize()` | Current batch cap |
 
@@ -581,6 +596,7 @@ Both contracts use OpenZeppelin's `AccessControl` (role-based) rather than `Owna
 |---|---|---|---|---|
 | `ActivityAnchored` | `user`, `activityHash` | `timestamp` | all anchor-activity functions (per item in batches) | Activity hash recorded |
 | `IdentityAnchored` | `user`, `identityHash` | `timestamp` | `anchorIdentity`, `anchorIdentityFor` | One-time identity commitment set |
+| `AuditAnchored` | `actor`, `auditHash` | `timestamp` | `anchorAuditFor`, `anchorAuditBatchFor` (per item) | Internal audit event recorded — distinct from `ActivityAnchored` so indexers separate user activity from the operational audit trail |
 | `MaxBatchSizeUpdated` | — | `oldSize`, `newSize` | `setMaxBatchSize` | Batch cap changed |
 
 ### ReferralSystem Events
@@ -710,6 +726,30 @@ Backend detects validated health activity
 
 History reads: filter ActivityAnchored events by user  (ActivityService)
 Count reads:   getActivityCount(user)
+```
+
+### Audit Anchoring Flow (internal operational trail)
+
+```
+Backend records an operational action (e.g. doctor edits a care plan)
+  │
+  ├─ Build audit record { actor, action, subjectId, reason,
+  │                       previousStateHash, newStateHash, timestamp, nonce }
+  ├─ auditHash = hashAuditEvent(record)                    (src/lib/hash.js)
+  │    · previousStateHash/newStateHash chain the edit to the record state
+  │      before and after it — the full edit history is verifiable
+  │
+  └─ Relayer calls anchorAuditFor(actorWallet, auditHash)
+        │
+        ├─ [RELAYER_ROLE + whenNotPaused]  (relayer-only: no self-service path)
+        ├─ if actor == address(0)      → revert InvalidAddress()
+        ├─ if auditHash == bytes32(0)  → revert InvalidAuditHash()
+        ├─ if already anchored         → revert DuplicateAuditAnchor()
+        ├─ _auditAnchors[hash] = true      (separate registry from activities)
+        ├─ _auditCount[actor] += 1
+        └─ emit AuditAnchored(actor, hash, block.timestamp)
+
+History reads: filter AuditAnchored events by actor
 ```
 
 ### Identity Anchoring Flow (one-time)
@@ -893,6 +933,8 @@ docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 | Access control | `AccessControl` (roles) | `Ownable2Step` | Multiple key holders per role; cleaner privilege separation |
 | Activity history | Event logs only | On-chain array/mapping of records | Order-of-magnitude cheaper anchoring; events are equally tamper-proof and indexable |
 | Points & scores | Off-chain (folded into the hash preimage) | On-chain score accumulation | Reward logic evolves; immutable bytecode shouldn't encode business rules. The hash still commits to the point value |
+| Audit trail | Sibling event + separate registry in the tracker | Dedicated Audit contract / reuse `ActivityAnchored` | Same anchoring primitive, one deployment; distinct event + storage keep audit events out of user activity history and cleanly indexable |
+| Audit access | Relayer-only (no `VERIFIED_ROLE` path) | Self-service like activities | The internal audit trail is a platform function — individuals don't self-report operational edits |
 | Identity | One-time `bytes32` commitment per address | On-chain userId↔wallet registry | No PII on-chain; the mapping is backend state, the chain holds only the commitment proof |
 | Self-service access | `VERIFIED_ROLE` allowlist | Fully open | Global hash uniqueness makes open anchoring front-runnable/griefable; allowlist preserves self-custody for vetted users |
 | Attribution | Relayer `*For` functions attribute to the user | Relayer anchors as itself | Proofs must belong to the patient/referrer on-chain, while the relayer pays gas |
@@ -914,4 +956,4 @@ docker compose up                         # Prometheus (:9090) + Grafana (:3000)
 
 ---
 
-*Document version: reconciled 2026-07-05 (phase 5 — adds `ConsentSystem`). If contract interfaces change, update this document in the same PR — every function, event, and error named here must exist verbatim in `contracts/`.*
+*Document version: reconciled 2026-07-05 (phase 6 — adds audit anchoring to the tracker). If contract interfaces change, update this document in the same PR — every function, event, and error named here must exist verbatim in `contracts/`.*

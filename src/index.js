@@ -4,7 +4,7 @@ const WalletService = require('./services/WalletService');
 const RelayerService = require('./services/RelayerService');
 const ActivityService = require('./services/ActivityService');
 const ConsentService = require('./services/ConsentService');
-const { hashActivity, hashIdentity, generateNonce } = require('./lib/hash');
+const { hashActivity, hashIdentity, hashAuditEvent, generateNonce } = require('./lib/hash');
 const { scopeMask, purposeCode } = require('./lib/consent');
 const { ACTIVITY_TRACKER_ABI, CONSENT_SYSTEM_ABI } = require('./abi');
 const config = require('./config');
@@ -162,6 +162,77 @@ app.get('/users/:userId/activities', async (req, res) => {
         const activities = await activityService.getActivities(wallet.address);
 
         res.json({ success: true, userId, count, activities });
+    } catch (error) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
+/**
+ * Anchor an internal audit event (care-plan edit, referral edit, …).
+ * POST /audit
+ * Body: { actorId, action, subjectId, reason?, previousStateHash?, newStateHash? }
+ *
+ * The full audit record stays off-chain; only its keccak-256 hash is anchored,
+ * in a registry separate from user activities.
+ */
+app.post('/audit', async (req, res) => {
+    try {
+        const { actorId, action, subjectId, reason, previousStateHash, newStateHash } = req.body;
+
+        if (!actorId || !action || !subjectId) {
+            return res.status(400).json({ error: 'actorId, action and subjectId required' });
+        }
+        const actionKey = String(action).toUpperCase();
+        if (!config.AUDIT_ACTIONS.includes(actionKey)) {
+            return res.status(400).json({
+                error: `Unknown audit action '${action}'. Allowed: ${config.AUDIT_ACTIONS.join(', ')}`
+            });
+        }
+
+        const wallet = walletService.getWallet(actorId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'Actor not found. Create user first.' });
+        }
+
+        const audit = {
+            actor: actorId,
+            action: actionKey,
+            subjectId,
+            reason: reason ?? null,
+            previousStateHash: previousStateHash ?? null,
+            newStateHash: newStateHash ?? null,
+            timestamp: Date.now(),
+            nonce: generateNonce()
+        };
+        const auditHash = hashAuditEvent(audit);
+
+        const result = await relayerService.anchorAudit(wallet.address, auditHash);
+
+        res.json({
+            success: result.success,
+            audit: { ...audit, actorAddress: wallet.address, auditHash },
+            transaction: result
+        });
+    } catch (error) {
+        res.status(500).json({ error: error.message });
+    }
+});
+
+/**
+ * Get the anchored audit trail for an actor.
+ * GET /actors/:actorId/audits
+ */
+app.get('/actors/:actorId/audits', async (req, res) => {
+    try {
+        const wallet = walletService.getWallet(req.params.actorId);
+        if (!wallet) {
+            return res.status(404).json({ error: 'Actor not found' });
+        }
+
+        const count = await activityService.getAuditCount(wallet.address);
+        const audits = await activityService.getAuditEvents(wallet.address);
+
+        res.json({ success: true, actorId: req.params.actorId, count, audits });
     } catch (error) {
         res.status(500).json({ error: error.message });
     }

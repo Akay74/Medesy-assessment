@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 A hybrid on-chain/off-chain system for the Medesy healthcare protocol. The blockchain layer is a **tamper-resistant audit and settlement layer** — it stores only cryptographic proofs (hashes), attribution facts, and reward balances. All PII, health records, and reward-calculation logic stay off-chain. See `README.md` (smart-contract spec) and `Medesy_Trust_Architecture.md` (product/trust vision) for the full design rationale.
 
 Three independent, immutable (non-upgradeable, no proxy) Solidity contracts:
-- **`MedesyActivityTracker`** — anchors globally-unique activity hashes and a one-time identity hash per user; `Pausable`, `AccessControl` (`RELAYER_ROLE`/`PAUSER_ROLE`/admin).
+- **`MedesyActivityTracker`** — anchors globally-unique activity hashes, a one-time identity hash per user, and relayer-only internal audit hashes (separate registry); `Pausable`, `AccessControl` (`RELAYER_ROLE`/`PAUSER_ROLE`/admin).
 - **`ReferralSystem`** — records immutable user→referrer attribution and accrues ERC-20 reward balances that referrers self-claim; `Pausable` + reward-pool accounting.
 - **`ConsentSystem`** — records consent grants (user → recipient provider, opaque purpose code + scope bitmask, optional expiry) and answers the `isConsentActive` gate the backend checks before releasing context; append-only records, withdraw + re-grant supported.
 
@@ -71,6 +71,7 @@ structs.sol (SharedStructs library — IdentityAnchor + ConsentRecord)
 - Anchoring exists in two forms: caller-attributed (`anchorActivity`/`anchorActivityBatch`/`anchorIdentity`, `msg.sender`, gated by `VERIFIED_ROLE` — an allowlist that stops anonymous callers front-running the globally-unique hashes) and relayer on-behalf (`anchorActivityFor`/`anchorActivityBatchFor`/`anchorIdentityFor`, gated by `RELAYER_ROLE`, attributes to the passed `user`).
 - Activity hashes are **globally unique** — a repeat hash reverts `DuplicateActivityAnchor`. Identity can be anchored exactly once per address (`IdentityAlreadySet`).
 - **No on-chain activity list**: only a per-user `getActivityCount` + `isActivityAnchored(hash)`. Full history is read from `ActivityAnchored` event logs (the `ActivityService.getActivities` does this). This is a deliberate gas optimization.
+- **Audit anchoring** (`anchorAuditFor`/`anchorAuditBatchFor`, relayer-only by design — no VERIFIED self-service): tamper-evident proofs of internal operational actions (care-plan edits, referral edits, consent-withdrawal reasons). Separate registry + per-actor count (`isAuditAnchored`/`getAuditCount`) so audit anchors never inflate user activity history; history from `AuditAnchored` events. Hash preimage convention is `hashAuditEvent` in `src/lib/hash.js` — `previousStateHash`/`newStateHash` chain each edit to the record state before/after.
 - Roles: admin (`setMaxBatchSize`), `RELAYER_ROLE` (on-behalf anchoring), `VERIFIED_ROLE` (self-service anchoring; not granted at construction — admin grants it), `PAUSER_ROLE` (`pause`/`unpause`; anchoring is `whenNotPaused`). No `ReentrancyGuard` — there are no external calls.
 
 ### ReferralSystem

@@ -27,6 +27,15 @@ interface IMedesyActivityTracker is GenericErrors {
     /// @param timestamp Block timestamp.
     event IdentityAnchored(address indexed user, bytes32 indexed identityHash, uint256 timestamp);
 
+    /// @notice Emitted when an internal audit event is anchored (single or per batch item).
+    /// @dev Distinct from `ActivityAnchored` so indexers can separate user activity
+    ///      from Medesy's internal operational audit trail (care-plan edits, referral
+    ///      edits, consent-withdrawal reasons, …) without parsing hash preimages.
+    /// @param actor Address the operational action is attributed to (staff/provider/system identity).
+    /// @param auditHash Hash of the off-chain audit record (see src/lib/hash.js `hashAuditEvent`).
+    /// @param timestamp Block timestamp of the anchoring.
+    event AuditAnchored(address indexed actor, bytes32 indexed auditHash, uint256 timestamp);
+
     /// @notice Emitted when the maximum batch size is updated by admin.
     event MaxBatchSizeUpdated(uint256 oldSize, uint256 newSize);
 
@@ -56,6 +65,18 @@ interface IMedesyActivityTracker is GenericErrors {
     /// @notice Anchors a one-time identity hash on behalf of `user`.
     function anchorIdentityFor(address user, bytes32 identityHash) external;
 
+    // Audit Anchoring (relayer-attributed, RELAYER_ROLE)
+    // Internal operational actions (care-plan edits, referral edits, consent-withdrawal
+    // reasons) anchored as tamper-evident proofs. Deliberately relayer-only — the audit
+    // trail is a platform function, not a self-service one — and kept in a separate
+    // registry/count so audit events never pollute user activity history.
+
+    /// @notice Anchors a single audit hash attributed to `actor`.
+    function anchorAuditFor(address actor, bytes32 auditHash) external;
+
+    /// @notice Anchors multiple audit hashes attributed to `actor` in one transaction.
+    function anchorAuditBatchFor(address actor, bytes32[] calldata auditHashes) external;
+
     // Administration
 
     /// @notice Halts all anchoring. Callable by PAUSER_ROLE.
@@ -74,6 +95,12 @@ interface IMedesyActivityTracker is GenericErrors {
 
     /// @notice Whether `activityHash` has ever been anchored (global uniqueness registry).
     function isActivityAnchored(bytes32 activityHash) external view returns (bool);
+
+    /// @notice Total number of audit events attributed to `actor`.
+    function getAuditCount(address actor) external view returns (uint256);
+
+    /// @notice Whether `auditHash` has ever been anchored (separate registry from activities).
+    function isAuditAnchored(bytes32 auditHash) external view returns (bool);
 
     /// @notice Identity anchor record for `user` (identityHash, timestamp, isSet).
     function getIdentityAnchor(address user) external view returns (SharedStructs.IdentityAnchor memory);

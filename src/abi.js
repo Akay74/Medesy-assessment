@@ -13,6 +13,9 @@ const ACTIVITY_TRACKER_ABI = [
     "function anchorActivityFor(address user, bytes32 activityHash) external",
     "function anchorActivityBatchFor(address user, bytes32[] activityHashes) external",
     "function anchorIdentityFor(address user, bytes32 identityHash) external",
+    // audit anchoring (relayer-only, separate registry from activities)
+    "function anchorAuditFor(address actor, bytes32 auditHash) external",
+    "function anchorAuditBatchFor(address actor, bytes32[] auditHashes) external",
     // self-service anchoring (msg.sender)
     "function anchorActivity(bytes32 activityHash) external",
     "function anchorActivityBatch(bytes32[] activityHashes) external",
@@ -20,11 +23,14 @@ const ACTIVITY_TRACKER_ABI = [
     // views
     "function getActivityCount(address user) external view returns (uint256)",
     "function isActivityAnchored(bytes32 activityHash) external view returns (bool)",
+    "function getAuditCount(address actor) external view returns (uint256)",
+    "function isAuditAnchored(bytes32 auditHash) external view returns (bool)",
     "function getIdentityAnchor(address user) external view returns (tuple(bytes32 identityHash, uint256 timestamp, bool isSet))",
     "function getMaxBatchSize() external view returns (uint256)",
     // events
     "event ActivityAnchored(address indexed user, bytes32 indexed activityHash, uint256 timestamp)",
-    "event IdentityAnchored(address indexed user, bytes32 indexed identityHash, uint256 timestamp)"
+    "event IdentityAnchored(address indexed user, bytes32 indexed identityHash, uint256 timestamp)",
+    "event AuditAnchored(address indexed actor, bytes32 indexed auditHash, uint256 timestamp)"
 ];
 
 /**
